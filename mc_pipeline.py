@@ -310,6 +310,39 @@ def bootstrap_mc(metric_df: pd.DataFrame, human: Sequence[float], syn_df: pd.Dat
             "CI95_high": float(np.nanpercentile(vals, 97.5))}
 
 
+def bootstrap_mc_multi(metric_df: pd.DataFrame, human: Sequence[float], syn_dfs: Dict[str, pd.DataFrame],
+                       metric_cols: Sequence[str], n_boot: int = 1000, seed: int = 0,
+                       item_col: str = "item_id", syn_variant: str = "r_syn") -> pd.DataFrame:
+    """Bootstrap MC cho nhiều bộ dữ liệu tổng hợp (vd zero-shot vs few-shot) với CÙNG mẫu resample
+    ở mỗi vòng -> so sánh cặp công bằng. Trả về CI95 cho từng bộ và cho hiệu số (bộ sau − bộ đầu)."""
+    rng = np.random.default_rng(seed)
+    human = np.asarray(human, float)
+    n = len(human)
+    names = list(syn_dfs)
+    groups = {k: {i: g for i, g in df.groupby(item_col)} for k, df in syn_dfs.items()}
+    keys = np.arange(n)
+    vals = {k: [] for k in names}
+    for _ in range(n_boot):
+        idx = rng.integers(0, n, n)
+        rh = human_correlation(metric_df.iloc[idx].reset_index(drop=True), human[idx])["r_hum"]
+        kidx = rng.choice(keys, n, replace=True)
+        for k in names:
+            parts = [groups[k][i].assign(**{item_col: j}) for j, i in enumerate(kidx) if i in groups[k]]
+            rs = synthetic_correlation(pd.concat(parts), metric_cols, item_col=item_col)[syn_variant]
+            cols = [c for c in metric_cols if c in rh.index]
+            vals[k].append(_spearman(rh[cols].values, rs[cols].values))
+    rows = []
+    for k in names:
+        v = np.array(vals[k], float)
+        rows.append({"set": k, "MC_mean": np.nanmean(v), "CI95_low": np.nanpercentile(v, 2.5),
+                     "CI95_high": np.nanpercentile(v, 97.5)})
+    for k in names[1:]:
+        d = np.array(vals[k], float) - np.array(vals[names[0]], float)
+        rows.append({"set": f"{k} − {names[0]}", "MC_mean": np.nanmean(d), "CI95_low": np.nanpercentile(d, 2.5),
+                     "CI95_high": np.nanpercentile(d, 97.5), "P(diff>0)": float(np.nanmean(d > 0))})
+    return pd.DataFrame(rows).set_index("set")
+
+
 def level_monotonicity(syn_df: pd.DataFrame, metric_cols: Sequence[str], level_col="level") -> pd.DataFrame:
     """Kiểm tra sanity: điểm trung bình của metric có giảm dần theo mức hỏng không."""
     means = syn_df.groupby(level_col)[list(metric_cols)].mean().T
@@ -427,17 +460,67 @@ CORRUPT_SYSTEM = (
     "controlled amounts of translation errors. You always write in the target language and output only JSON."
 )
 
-CORRUPT_PROMPT_VERSION = "v1"
+CORRUPT_PROMPT_VERSION = "v2"
+CORRUPT_MODES = ("zero", "few")
 
 
-def _corrupt_user_prompt(src: str, ref: str, src_lang: str, tgt_lang: str) -> str:
+def load_fewshot_examples(path: str | Path) -> List[dict]:
+    """Đọc ví dụ few-shot do người dùng tự viết (xem prompts/fewshot_vi_en.json).
+    Mỗi ví dụ: {"src": ..., "ref": ..., "levels": {"<mức>": "<câu hỏng mẫu>", ...}}
+    Không cần đủ 6 mức — chỉ những mức có ví dụ mới được đưa vào prompt."""
+    path = Path(path)
+    if not path.exists():
+        raise FileNotFoundError(f"Không thấy file ví dụ few-shot: {path}")
+    obj = json.loads(path.read_text(encoding="utf-8"))
+    raw = obj["examples"] if isinstance(obj, dict) else obj
+    out = []
+    for i, ex in enumerate(raw):
+        src, ref = str(ex.get("src", "")).strip(), str(ex.get("ref", "")).strip()
+        levels = {int(k): str(v).strip() for k, v in (ex.get("levels") or {}).items() if str(v).strip()}
+        texts = [src, ref, *levels.values()]
+        if any("TODO" in t for t in texts):
+            raise ValueError(f"{path}: ví dụ #{i + 1} vẫn còn chữ 'TODO' — hãy điền nội dung thật hoặc xoá ví dụ đó.")
+        if not src or not ref or not levels:
+            raise ValueError(f"{path}: ví dụ #{i + 1} cần đủ 'src', 'ref' và ít nhất 1 mức trong 'levels'.")
+        bad = [k for k in levels if k not in range(N_LEVELS)]
+        if bad:
+            raise ValueError(f"{path}: ví dụ #{i + 1} có mức không hợp lệ {bad} (chỉ 0–{N_LEVELS - 1}).")
+        out.append({"src": src, "ref": ref, "levels": dict(sorted(levels.items()))})
+    if not out:
+        raise ValueError(f"{path}: chưa có ví dụ nào.")
+    covered = sorted({k for ex in out for k in ex["levels"]})
+    print(f"✓ {len(out)} ví dụ few-shot | các mức có ví dụ: {covered}")
+    return out
+
+
+def _format_fewshot(examples: Sequence[dict], src_lang: str, tgt_lang: str) -> str:
+    parts = ["Here are reference examples written by the researchers showing what some severity levels "
+             "should look like (not every level is illustrated). Follow the same style and degree of damage:\n"]
+    for i, ex in enumerate(examples, 1):
+        parts.append(f"### Example {i}")
+        parts.append(f"Source ({LANG_NAMES.get(src_lang, src_lang)}): {ex['src']}")
+        parts.append(f"Correct translation ({LANG_NAMES.get(tgt_lang, tgt_lang)}): {ex['ref']}")
+        for k, v in ex["levels"].items():
+            parts.append(f"Level {k}: {v}")
+        parts.append("")
+    return "\n".join(parts) + "\n"
+
+
+def _corrupt_user_prompt(src: str, ref: str, src_lang: str, tgt_lang: str,
+                         examples: Optional[Sequence[dict]] = None) -> str:
+    """zero-shot: chỉ có định nghĩa 6 mức (LEVEL_SPECS).
+    few-shot : giống hệt zero-shot + thêm các câu mẫu do người dùng viết. Hai chế độ chỉ khác nhau đúng
+               ở phần ví dụ, để so sánh công bằng."""
     levels = "\n".join(f'  "{k}": {v}' for k, v in LEVEL_SPECS.items())
+    shots = _format_fewshot(examples, src_lang, tgt_lang) if examples else ""
     return (
-        f"Source ({LANG_NAMES.get(src_lang, src_lang)}):\n{src}\n\n"
-        f"Correct translation ({LANG_NAMES.get(tgt_lang, tgt_lang)}):\n{ref}\n\n"
-        f"Produce {N_LEVELS} versions of the correct translation, written in "
+        f"Produce {N_LEVELS} versions of a correct translation, written in "
         f"{LANG_NAMES.get(tgt_lang, tgt_lang)}, one per severity level. Quality must strictly decrease "
         f"from level 0 to level 5, and each level must be clearly worse than the previous one:\n{levels}\n\n"
+        + shots +
+        "### Now your task\n"
+        f"Source ({LANG_NAMES.get(src_lang, src_lang)}):\n{src}\n\n"
+        f"Correct translation ({LANG_NAMES.get(tgt_lang, tgt_lang)}):\n{ref}\n\n"
         "Keep roughly the same length and register as the correct translation. "
         'Return ONLY a JSON object with keys "0","1","2","3","4","5" mapping to the rewritten strings.'
     )
@@ -458,17 +541,34 @@ def _parse_levels(text: str) -> Optional[Dict[int, str]]:
 
 
 class LLMCorruptor:
-    def __init__(self, client: LLMClient, cache_path: str | Path, src_lang: str, tgt_lang: str):
-        self.client, self.src_lang, self.tgt_lang = client, src_lang, tgt_lang
+    """mode='zero': chỉ dùng định nghĩa 6 mức. mode='few': thêm ví dụ few-shot (fewshot_examples
+    là list từ load_fewshot_examples() hoặc đường dẫn file JSON)."""
+
+    def __init__(self, client: LLMClient, cache_path: str | Path, src_lang: str, tgt_lang: str,
+                 mode: str = "zero", fewshot_examples=None):
+        if mode not in CORRUPT_MODES:
+            raise ValueError(f"mode phải là một trong {CORRUPT_MODES}")
+        self.client, self.src_lang, self.tgt_lang, self.mode = client, src_lang, tgt_lang, mode
+        if mode == "few":
+            if fewshot_examples is None:
+                raise ValueError("mode='few' cần fewshot_examples (list hoặc đường dẫn file JSON)")
+            if isinstance(fewshot_examples, (str, Path)):
+                fewshot_examples = load_fewshot_examples(fewshot_examples)
+            self.examples = list(fewshot_examples)
+        else:
+            self.examples = []
+        # Ví dụ thay đổi -> khoá cache thay đổi -> tự sinh lại, không dùng nhầm kết quả cũ
+        self._shots_sig = hashlib.sha1(json.dumps(self.examples, ensure_ascii=False, sort_keys=True)
+                                       .encode("utf-8")).hexdigest()[:12]
         self.cache = JsonlCache(cache_path)
 
     def corrupt_one(self, src: str, ref: str) -> Dict[int, str]:
         key = JsonlCache.make_key(CORRUPT_PROMPT_VERSION, self.client.cfg.provider, self.client.cfg.model,
-                                  self.src_lang, self.tgt_lang, src, ref)
+                                  self.src_lang, self.tgt_lang, self.mode, self._shots_sig, src, ref)
         hit = self.cache.get(key)
         if hit:
             return {int(k): v for k, v in hit.items()}
-        user = _corrupt_user_prompt(src, ref, self.src_lang, self.tgt_lang)
+        user = _corrupt_user_prompt(src, ref, self.src_lang, self.tgt_lang, self.examples)
         for _ in range(3):
             parsed = _parse_levels(self.client.chat(CORRUPT_SYSTEM, user))
             if parsed:
@@ -477,6 +577,12 @@ class LLMCorruptor:
         raise ValueError("LLM không trả về JSON hợp lệ cho câu: " + ref[:80])
 
     def corrupt(self, srcs: Sequence[str], refs: Sequence[str]) -> pd.DataFrame:
+        if self.examples:
+            shot_texts = {ex["ref"].strip() for ex in self.examples} | {ex["src"].strip() for ex in self.examples}
+            leak = [i for i, (s, r) in enumerate(zip(srcs, refs)) if s.strip() in shot_texts or r.strip() in shot_texts]
+            if leak:
+                warnings.warn(f"{len(leak)} câu cần làm hỏng trùng với câu ví dụ few-shot (item {leak[:10]}). "
+                              "Nên dùng câu ví dụ nằm ngoài tập đánh giá.")
         return _run_corruption(self.corrupt_one, srcs, refs, self.client.cfg.max_workers)
 
 
@@ -542,6 +648,8 @@ def _run_corruption(fn, srcs, refs, max_workers: int) -> pd.DataFrame:
                 warnings.warn(f"item {i} lỗi: {e}")
     if failed:
         print(f"⚠ {len(failed)} câu làm hỏng thất bại, bị loại: {failed[:20]}")
+    if not results:
+        raise RuntimeError("Tất cả câu đều làm hỏng thất bại — kiểm tra API key, tên model LLM và các cảnh báo phía trên.")
     rows = [{"item_id": i, "level": lvl, "src": srcs[i], "ref": refs[i], "hyp": txt}
             for i in sorted(results) for lvl, txt in sorted(results[i].items())]
     return pd.DataFrame(rows)
@@ -661,6 +769,40 @@ def inter_annotator_agreement(wide: pd.DataFrame) -> Dict[str, object]:
     out["pairwise"] = pd.DataFrame(pw)
     out["mean_pairwise_spearman"] = float(out["pairwise"]["spearman"].mean()) if pw else np.nan
     return out
+
+
+def load_annotations(ann_dir: str | Path, item_ids: Sequence[int],
+                     annotators: Optional[Sequence[str]] = None, min_scored: int = 1):
+    """Đọc phiếu do tool chấm điểm (annotation_tool/server.py) ghi ra: <ann_dir>/phase2_<tên>.csv.
+
+    Trả về (wide, comments):
+      wide     : index = item_id, cột = người chấm, giá trị = điểm 0–100 (NaN = chưa chấm)
+      comments : bảng dài (item_id, annotator, comment) các ghi chú khác rỗng
+    annotators=None -> lấy tất cả người chấm có file; bỏ người có < min_scored câu đã chấm."""
+    ann_dir = Path(ann_dir)
+    names = annotators or sorted(p.stem[len("phase2_"):] for p in ann_dir.glob("phase2_*.csv"))
+    scores, notes = {}, []
+    for a in names:
+        p = ann_dir / f"phase2_{a}.csv"
+        if not p.exists():
+            print(f"• {a}: chưa có file {p}")
+            continue
+        d = pd.read_csv(p, encoding="utf-8-sig", sep=None, engine="python", dtype=str)  # tự nhận ',' hoặc ';'
+        s = pd.to_numeric(d["score_0_100"].str.replace(",", ".", regex=False), errors="coerce")
+        bad = s[(s < 0) | (s > 100)]
+        if not bad.empty:
+            raise ValueError(f"{a}: điểm ngoài khoảng 0–100 ở item {d.item_id[bad.index].tolist()}")
+        if s.notna().sum() < min_scored:
+            print(f"• {a}: mới chấm {s.notna().sum()} câu -> bỏ qua")
+            continue
+        scores[a] = pd.Series(s.values, index=d.item_id.astype(int))
+        if "comment" in d:
+            for iid, c in zip(d.item_id.astype(int), d.comment.fillna("")):
+                if c.strip():
+                    notes.append({"item_id": iid, "annotator": a, "comment": c.strip()})
+    wide = pd.DataFrame(scores).reindex(list(item_ids))
+    wide.index.name = "item_id"
+    return wide, pd.DataFrame(notes, columns=["item_id", "annotator", "comment"])
 
 
 def aggregate_human_scores(wide: pd.DataFrame) -> pd.DataFrame:
