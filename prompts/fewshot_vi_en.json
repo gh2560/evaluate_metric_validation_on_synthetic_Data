@@ -1,0 +1,30 @@
+{
+  "_huong_dan": [
+    "File ví dụ few-shot cho việc làm hỏng câu ở Giai đoạn 2 (vi -> en). Bạn tự viết tay.",
+    "Mỗi ví dụ gồm: src = câu nguồn tiếng Việt, ref = bản dịch tiếng Anh ĐÚNG, levels = câu hỏng mẫu theo mức.",
+    "Không cần đủ 6 mức: chỉ ghi những mức bạn muốn minh hoạ (vd 0, 3, 5). Mức hợp lệ: 0..5.",
+    "Mức 0 = viết lại không lỗi; 1 = 1 lỗi rất nhỏ; 2 = 2-3 lỗi nhỏ; 3 = 1 lỗi nghĩa lớn; 4 = nhiều lỗi lớn; 5 = sai gần hết.",
+    "KHÔNG dùng câu nằm trong tập đánh giá (data/phase2_items.csv) làm ví dụ — chọn câu khác của PhoMT hoặc tự đặt.",
+    "Xoá mọi chữ TODO trước khi chạy; notebook sẽ báo lỗi nếu còn TODO. Sửa ví dụ -> cache tự sinh lại kết quả few-shot."
+  ],
+  "examples": [
+    {
+      "src": "TODO: câu nguồn tiếng Việt",
+      "ref": "TODO: correct English translation",
+      "levels": {
+        "0": "TODO: fluent rewrite with no errors",
+        "3": "TODO: one major meaning error",
+        "5": "TODO: mostly wrong translation"
+      }
+    },
+    {
+      "src": "TODO: câu nguồn tiếng Việt thứ hai",
+      "ref": "TODO: correct English translation",
+      "levels": {
+        "1": "TODO: one very minor error",
+        "2": "TODO: two or three minor errors",
+        "4": "TODO: several major errors"
+      }
+    }
+  ]
+}
