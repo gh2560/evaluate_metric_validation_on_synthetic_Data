@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chấm điểm bản dịch</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #ffffff; --text: #1d2330; --muted: #646d7e; --line: #dfe3ea;
+    --accent: #2f6fdb; --accent-soft: #e6eefc; --ok: #1f8a4c; --warn: #b26a00; --err: #c0392b;
+    --src: #fff8e6; --ref: #eef7f0; --mt: #eef3fd;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14171d; --card: #1c2028; --text: #e6e9ef; --muted: #9aa3b2; --line: #2e3440;
+      --accent: #6c9cf0; --accent-soft: #23304a; --ok: #4cc27f; --warn: #e0a040; --err: #ef6b5b;
+      --src: #2a2618; --ref: #1b2a20; --mt: #1c2435;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 16px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  .wrap { max-width: 920px; margin: 0 auto; padding: 20px 16px 60px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .muted { color: var(--muted); font-size: 14px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 18px; margin-top: 14px; }
+  input[type=text], textarea, input[type=number] {
+    font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line);
+    border-radius: 8px; padding: 8px 10px; }
+  textarea { width: 100%; min-height: 56px; resize: vertical; }
+  button { font: inherit; border: 1px solid var(--line); background: var(--card); color: var(--text);
+           border-radius: 8px; padding: 8px 14px; cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button:disabled { opacity: .45; cursor: default; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .between { justify-content: space-between; }
+  .label { font-size: 12px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); margin-bottom: 4px; }
+  .text { padding: 12px 14px; border-radius: 8px; white-space: pre-wrap; word-wrap: break-word; }
+  .src { background: var(--src); } .ref { background: var(--ref); } .mt { background: var(--mt); font-size: 17px; }
+  .block { margin-bottom: 12px; }
+  .bar { height: 8px; background: var(--line); border-radius: 99px; overflow: hidden; flex: 1; min-width: 120px; }
+  .bar > div { height: 100%; background: var(--ok); width: 0; transition: width .2s; }
+  input[type=range] { flex: 1; min-width: 200px; accent-color: var(--accent); }
+  #scoreNum { width: 80px; text-align: center; font-weight: 600; }
+  .anchors { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .chips button { padding: 4px 10px; font-size: 14px; }
+  .status { font-size: 14px; min-height: 20px; }
+  .status.ok { color: var(--ok); } .status.err { color: var(--err); } .status.warn { color: var(--warn); }
+  details summary { cursor: pointer; font-weight: 600; }
+  table { border-collapse: collapse; width: 100%; font-size: 14px; margin-top: 8px; }
+  td, th { border-top: 1px solid var(--line); padding: 6px 8px; text-align: left; vertical-align: top; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(34px, 1fr)); gap: 4px; margin-top: 10px; }
+  .grid button { padding: 4px 0; font-size: 12px; }
+  .grid .done { background: var(--accent-soft); border-color: var(--accent); }
+  .grid .cur { outline: 2px solid var(--accent); }
+  kbd { border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; padding: 0 5px; font-size: 12px; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Chấm điểm bản dịch Việt → Anh</h1>
+  <div class="muted">Giai đoạn 2 · điểm được tự động lưu vào <code>annotations/phase2_&lt;tên&gt;.csv</code></div>
+
+  <!-- Đăng nhập theo tên -->
+  <div class="card" id="login">
+    <div class="label">Tên người chấm (chữ không dấu, số, _ hoặc -)</div>
+    <div class="row">
+      <input type="text" id="name" placeholder="vd: annotator1" autocomplete="off" maxlength="32">
+      <button class="primary" id="start">Bắt đầu chấm</button>
+    </div>
+    <div class="status err" id="loginMsg"></div>
+    <div id="progressAll" class="muted" style="margin-top:10px"></div>
+  </div>
+
+  <!-- Hướng dẫn -->
+  <div class="card">
+    <details id="guide">
+      <summary>Hướng dẫn chấm (thang 0–100)</summary>
+      <ul>
+        <li>Chấm <b>bản dịch so với nghĩa của câu nguồn</b>. Câu đích chỉ để tham khảo, giúp hiểu nghĩa câu nguồn.</li>
+        <li>Bản dịch <b>khác chữ nhưng đúng nghĩa</b> vẫn được điểm cao — không trừ điểm chỉ vì khác câu đích.</li>
+        <li>Ưu tiên <b>độ chính xác về nghĩa</b> hơn độ trôi chảy. Dùng toàn bộ thang điểm.</li>
+        <li>Chấm <b>độc lập</b>, không bàn bạc với thành viên khác.</li>
+        <li>Nếu thấy chính câu đích sai/lệch nghĩa so với câu nguồn, ghi <code>REF_SAI</code> vào ghi chú.</li>
+      </ul>
+      <table>
+        <tr><th>Điểm</th><th>Mô tả</th></tr>
+        <tr><td>0</td><td>Vô nghĩa / không liên quan / sai hoàn toàn</td></tr>
+        <tr><td>33</td><td>Giữ được vài ý, nhưng có lỗi nghĩa nghiêm trọng hoặc thiếu ý lớn</td></tr>
+        <tr><td>66</td><td>Đa số ý đúng, có lỗi ngữ pháp / dùng từ hoặc lỗi nghĩa nhỏ</td></tr>
+        <tr><td>100</td><td>Nghĩa hoàn hảo, ngữ pháp tự nhiên như người bản xứ</td></tr>
+      </table>
+      <p class="muted">Phím tắt: <kbd>Enter</kbd> lưu &amp; sang câu tiếp · <kbd>←</kbd>/<kbd>→</kbd> câu trước/sau · <kbd>N</kbd> câu chưa chấm kế tiếp (khi không gõ trong ô ghi chú).</p>
+    </details>
+  </div>
+
+  <!-- Màn hình chấm -->
+  <div id="work" class="hidden">
+    <div class="card">
+      <div class="row between">
+        <div><b id="who"></b> · câu <b id="pos"></b> / <span id="total"></span></div>
+        <div class="row" style="flex:1; max-width:380px">
+          <div class="bar"><div id="barFill"></div></div>
+          <span class="muted" id="doneTxt"></span>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="block"><div class="label">Câu nguồn (tiếng Việt)</div><div class="text src" id="src"></div></div>
+      <div class="block" id="refBlock"><div class="label">Câu đích tham khảo (tiếng Anh)</div><div class="text ref" id="ref"></div></div>
+      <div class="block"><div class="label">Bản dịch cần chấm</div><div class="text mt" id="mt"></div></div>
+
+      <div class="label" style="margin-top:16px">Điểm</div>
+      <div class="row">
+        <input type="range" id="slider" min="0" max="100" step="1" value="50">
+        <input type="number" id="scoreNum" min="0" max="100" step="1" placeholder="—">
+      </div>
+      <div class="anchors"><span>0 sai hoàn toàn</span><span>33 lỗi nghĩa nặng</span><span>66 lỗi nhỏ</span><span>100 hoàn hảo</span></div>
+      <div class="row chips" style="margin-top:8px">
+        <span class="muted">Nhanh:</span>
+        <button data-v="0">0</button><button data-v="20">20</button><button data-v="33">33</button>
+        <button data-v="50">50</button><button data-v="66">66</button><button data-v="80">80</button>
+        <button data-v="90">90</button><button data-v="100">100</button>
+      </div>
+
+      <div class="label" style="margin-top:14px">Ghi chú (tuỳ chọn)</div>
+      <textarea id="comment" placeholder="vd: sai thuật ngữ, thiếu ý..., hoặc REF_SAI"></textarea>
+
+      <div class="row between" style="margin-top:14px">
+        <div class="row">
+          <button id="prev">← Trước</button>
+          <button id="next">Sau →</button>
+          <button id="nextTodo">Câu chưa chấm (N)</button>
+        </div>
+        <div class="row">
+          <span class="status" id="status"></span>
+          <button class="primary" id="save">Lưu &amp; tiếp (Enter)</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <details>
+        <summary>Danh sách câu (ô tô màu = đã chấm)</summary>
+        <div class="grid" id="grid"></div>
+      </details>
+      <div class="row" style="margin-top:12px"><button id="logout">Đổi người chấm</button></div>
+    </div>
+  </div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let S = null, idx = 0, scoreSet = false, dirty = false;
+
+function safeGet(k) { try { return localStorage.getItem(k); } catch { return null; } }
+function safeSet(k, v) { try { localStorage.setItem(k, v); } catch {} }
+
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+
+async function loadProgress() {
+  try {
+    const p = await api("/api/progress");
+    $("progressAll").textContent = p.length
+      ? "Tiến độ: " + p.map(x => `${x.annotator} ${x.done}/${x.total}`).join(" · ")
+      : "Chưa có ai chấm.";
+  } catch {}
+}
+
+async function start() {
+  const name = $("name").value.trim();
+  $("loginMsg").textContent = "";
+  try {
+    S = await api("/api/session?annotator=" + encodeURIComponent(name));
+  } catch (e) { $("loginMsg").textContent = e.message; return; }
+  safeSet("annotator", name);
+  $("login").classList.add("hidden");
+  $("work").classList.remove("hidden");
+  $("who").textContent = S.annotator;
+  $("total").textContent = S.items.length;
+  $("refBlock").classList.toggle("hidden", !S.show_reference);
+  const saved = parseInt(safeGet("pos_" + name) || "", 10);
+  const firstTodo = S.items.findIndex(it => it.score === null);
+  idx = Number.isInteger(saved) && saved >= 0 && saved < S.items.length ? saved : Math.max(0, firstTodo);
+  buildGrid(); show();
+}
+
+function buildGrid() {
+  const g = $("grid"); g.innerHTML = "";
+  S.items.forEach((it, i) => {
+    const b = document.createElement("button");
+    b.textContent = i + 1;
+    b.onclick = () => go(i);
+    g.appendChild(b);
+  });
+}
+
+function refreshMeta() {
+  const done = S.items.filter(it => it.score !== null).length;
+  $("doneTxt").textContent = `${done}/${S.items.length} đã chấm`;
+  $("barFill").style.width = (100 * done / S.items.length) + "%";
+  [...$("grid").children].forEach((b, i) => {
+    b.classList.toggle("done", S.items[i].score !== null);
+    b.classList.toggle("cur", i === idx);
+  });
+}
+
+function setScore(v, markDirty = true) {
+  if (v === null || v === "" || isNaN(v)) { scoreSet = false; $("scoreNum").value = ""; $("slider").value = 50; $("slider").style.opacity = .4; }
+  else { v = Math.max(0, Math.min(100, Math.round(+v))); scoreSet = true; $("scoreNum").value = v; $("slider").value = v; $("slider").style.opacity = 1; }
+  if (markDirty) { dirty = true; status("Chưa lưu", "warn"); }
+}
+
+function show() {
+  const it = S.items[idx];
+  $("pos").textContent = idx + 1;
+  $("src").textContent = it.src;
+  $("ref").textContent = it.ref || "";
+  $("mt").textContent = it.mt;
+  setScore(it.score, false);
+  $("comment").value = it.comment || "";
+  dirty = false;
+  status(it.score !== null ? "Đã lưu" : "", "ok");
+  $("prev").disabled = idx === 0;
+  $("next").disabled = idx === S.items.length - 1;
+  safeSet("pos_" + S.annotator, idx);
+  refreshMeta();
+}
+
+function status(t, cls) { const s = $("status"); s.textContent = t; s.className = "status " + (cls || ""); }
+
+async function save() {
+  if (!dirty) return true;
+  if (!scoreSet) { status("Hãy chọn điểm trước khi lưu", "err"); return false; }
+  const it = S.items[idx];
+  const score = +$("scoreNum").value, comment = $("comment").value;
+  try {
+    await api("/api/score", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ annotator: S.annotator, item_id: it.item_id, score, comment }) });
+  } catch (e) { status("Lỗi lưu: " + e.message, "err"); return false; }
+  it.score = score; it.comment = comment; dirty = false;
+  status("Đã lưu", "ok"); refreshMeta();
+  return true;
+}
+
+async function go(i) {
+  if (i < 0 || i >= S.items.length) return;
+  if (dirty && !(await save())) {
+    if (!confirm("Câu này chưa có điểm hợp lệ. Bỏ thay đổi và chuyển câu?")) return;
+  }
+  idx = i; show();
+}
+
+async function saveNext() {
+  if (!scoreSet) { status("Hãy chọn điểm trước khi lưu", "err"); return; }
+  dirty = true;
+  if (await save()) {
+    const nextTodo = S.items.findIndex((it, i) => i > idx && it.score === null);
+    if (nextTodo >= 0) { idx = nextTodo; show(); }
+    else if (S.items.every(it => it.score !== null)) status("🎉 Đã chấm xong tất cả câu!", "ok");
+    else if (idx < S.items.length - 1) { idx++; show(); }
+  }
+}
+
+function goNextTodo() {
+  const n = S.items.length;
+  for (let k = 1; k <= n; k++) { const j = (idx + k) % n; if (S.items[j].score === null) return go(j); }
+  status("Không còn câu chưa chấm", "ok");
+}
+
+$("start").onclick = start;
+$("name").addEventListener("keydown", e => { if (e.key === "Enter") start(); });
+$("slider").addEventListener("input", e => setScore(e.target.value));
+$("scoreNum").addEventListener("input", e => setScore(e.target.value === "" ? null : e.target.value));
+$("comment").addEventListener("input", () => { dirty = true; status("Chưa lưu", "warn"); });
+document.querySelectorAll(".chips button").forEach(b => b.onclick = () => setScore(b.dataset.v));
+$("save").onclick = saveNext;
+$("prev").onclick = () => go(idx - 1);
+$("next").onclick = () => go(idx + 1);
+$("nextTodo").onclick = goNextTodo;
+$("logout").onclick = async () => { if (dirty) await save(); location.reload(); };
+
+document.addEventListener("keydown", e => {
+  if (!S || $("work").classList.contains("hidden")) return;
+  const inText = e.target.tagName === "TEXTAREA";
+  if (e.key === "Enter" && !e.shiftKey && (!inText || e.ctrlKey || e.metaKey)) { e.preventDefault(); saveNext(); }
+  else if (!inText && e.target.tagName !== "INPUT") {
+    if (e.key === "ArrowLeft") go(idx - 1);
+    else if (e.key === "ArrowRight") go(idx + 1);
+    else if (e.key.toLowerCase() === "n") goNextTodo();
+  }
+});
+window.addEventListener("beforeunload", e => { if (dirty) { e.preventDefault(); e.returnValue = ""; } });
+
+$("name").value = safeGet("annotator") || "";
+loadProgress();
+</script>
+</body>
+</html>
