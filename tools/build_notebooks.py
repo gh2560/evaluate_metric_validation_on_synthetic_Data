@@ -170,7 +170,7 @@ r_hum.sort_values("r_hum", ascending=False)
 md(r'''
 **Đối chiếu nhanh với kỳ vọng từ WMT Metrics Shared Task:** các metric học máy (COMET, BLEURT) thường tương quan với MQM cao hơn rõ rệt so với BLEU/ROUGE; chrF thường đứng đầu nhóm lexical. Nếu thứ tự ở trên ngược hẳn (vd BLEU > COMET) → nghi ngờ lỗi dữ liệu/căn chỉnh cột.
 '''),
-md("## 3. LLM làm hỏng bản tham chiếu theo 6 mức"),
+md("## 3. LLM làm hỏng bản tham chiếu theo 6 mức (zero-shot)\nGĐ1 dùng **zero-shot**: prompt chỉ gồm định nghĩa 6 mức dưới đây, không có câu mẫu. (GĐ2 chạy thêm few-shot để so sánh.)"),
 code(r'''
 for k, v in mp.LEVEL_SPECS.items():
     print(f"Mức {k}: {v}")
@@ -182,7 +182,8 @@ if DRY_RUN:
 else:
     corruptor = mp.LLMCorruptor(mp.LLMClient(LLM_CFG),
                                 cache_path=CACHE_DIR / f"corrupt_{LANG_PAIR}_{LLM_CFG.model.replace('/', '_')}.jsonl",
-                                src_lang=SRC_LANG, tgt_lang=TGT_LANG)
+                                src_lang=SRC_LANG, tgt_lang=TGT_LANG,
+                                mode="zero")   # GĐ1 chỉ dùng zero-shot: prompt chỉ có định nghĩa 6 mức, không có câu mẫu
 
 # Làm hỏng ref; item_id = chỉ số dòng trong `sample` (cần cho bootstrap)
 syn = corruptor.corrupt(sample.src.tolist(), sample.ref.tolist())
@@ -251,7 +252,7 @@ code(r'''
 # Lưu kết quả để Giai đoạn 2 so sánh
 suffix = "_dryrun" if DRY_RUN else ""
 table.to_csv(RES_DIR / f"phase1_correlations_{LANG_PAIR}{suffix}.csv")
-json.dump({**mc, **ci, "lang_pair": LANG_PAIR, "n_segments": len(sample), "dry_run": DRY_RUN,
+json.dump({**mc, **ci, "lang_pair": LANG_PAIR, "n_segments": len(sample), "dry_run": DRY_RUN, "corrupt_mode": "zero",
            "llm": None if DRY_RUN else f"{LLM_CFG.provider}/{LLM_CFG.model}"},
           open(RES_DIR / f"phase1_mc_{LANG_PAIR}{suffix}.json", "w"), indent=2)
 print("Đã lưu vào", RES_DIR)
@@ -285,14 +286,17 @@ Dùng **đúng bộ code đã kiểm chứng ở Giai đoạn 1** (`mc_pipeline.
 
 1. Lấy 100–150 câu từ tập test PhoMT (`ura-hcmut/PhoMT`).
 2. Gọi các model dịch (nhiều hệ thống, chất lượng khác nhau → điểm người có độ phân tán).
-3. Xuất phiếu chấm → **mỗi thành viên nhóm chấm độc lập** (thang 0–100).
+3. Mỗi thành viên chấm độc lập (thang 0–100) bằng **tool chấm điểm chạy trên localhost** (`annotation_tool/`).
 4. Tính **IAA** (Krippendorff α, ICC, Spearman từng cặp) → gộp điểm người (z-score theo người chấm).
-5. 13 metric → `r_hum`; LLM làm hỏng ref tiếng Anh 6 mức → `r_syn`; **MC**.
+5. 13 metric → `r_hum`; LLM làm hỏng ref tiếng Anh 6 mức theo **2 chế độ prompt** → `r_syn`; **MC** cho từng chế độ:
+   - **zero-shot:** prompt chỉ có định nghĩa 6 mức (giống GĐ1).
+   - **few-shot:** như zero-shot + câu hỏng mẫu cho một số mức do nhóm **tự viết tay** trong `prompts/fewshot_vi_en.json`.
 6. So sánh với Giai đoạn 1.
 
 **Quy trình chạy notebook:**
-- **Lần 1:** chạy tới mục 3 → phiếu chấm được tạo trong `annotations/`. Gửi cho các thành viên chấm.
-- **Lần 2:** khi đã có đủ phiếu, chạy lại toàn bộ notebook.
+- **Lần 1:** chạy tới hết mục 2 → tạo `data/phase2_items.csv` (danh sách câu cần chấm).
+- **Chấm điểm:** mở tool `python annotation_tool/server.py` → trình duyệt `http://127.0.0.1:8765`. Tool ghi điểm vào `annotations/phase2_<tên>.csv`.
+- **Lần 2:** khi các thành viên chấm xong, chạy lại toàn bộ notebook — mục 4 đọc dữ liệu từ `annotations/`.
 - `DEMO_MODE = True` cho phép chạy hết notebook khi **chưa có** phiếu chấm (điểm người được *giả lập*) — chỉ để thử code, **không dùng để báo cáo**.
 '''),
 SETUP_INSTALL,
@@ -315,8 +319,8 @@ SEED      = 42
 SRC_LANG, TGT_LANG = "vi", "en"
 N_SENT    = 120                      # 100–150 câu
 MIN_WORDS, MAX_WORDS = 8, 50         # độ dài câu nguồn (tiếng Việt, số âm tiết)
-ANNOTATORS = ["annotator1", "annotator2", "annotator3"]   # đổi thành tên/mã thành viên nhóm
-SHOW_REFERENCE_TO_ANNOTATORS = False # False = chấm dựa trên câu nguồn (như WMT source-based DA)
+ANNOTATORS = None                    # None = đọc tất cả người chấm có file trong annotations/; hoặc ['an', 'binh', ...]
+MIN_SCORED = 1                       # bỏ người chấm có ít hơn số câu này
 DEMO_MODE = False                    # True = giả lập điểm người nếu chưa có phiếu chấm (KHÔNG dùng báo cáo)
 DRY_RUN   = False                    # True = làm hỏng bằng luật, không gọi LLM
 
@@ -406,9 +410,21 @@ display(items.system.value_counts())
 items[["src", "mt", "ref", "system"]].head()
 '''),
 md(r'''
-## 3. Xuất phiếu chấm cho từng thành viên
+## 3. Chấm điểm bằng tool trên localhost
 
-**Hướng dẫn chấm (thang 0–100, dựa trên DA/ESA của WMT)** — đọc câu nguồn tiếng Việt rồi chấm bản dịch tiếng Anh:
+Tool nằm ở `annotation_tool/` (chỉ dùng thư viện chuẩn Python, không cần cài thêm). Mở **terminal** tại thư mục gốc repo:
+
+```bash
+python annotation_tool/server.py                    # chỉ máy này truy cập: http://127.0.0.1:8765
+python annotation_tool/server.py --host 0.0.0.0     # cho thành viên khác cùng mạng LAN vào: http://<IP-máy-này>:8765
+```
+
+- Mỗi thành viên nhập **tên riêng** (chữ không dấu, số, `_`, `-`) rồi chấm; thứ tự câu được xáo riêng cho từng người, không hiển thị tên hệ thống dịch.
+- Màn hình hiển thị câu nguồn, **câu đích tham khảo** và bản dịch; chấm bằng thanh trượt 0–100, có ô ghi chú (ghi `REF_SAI` nếu câu đích sai).
+- Mỗi lần bấm *Lưu* điểm được ghi ngay vào `annotations/phase2_<tên>.csv` (+ nhật ký `annotations/log_<tên>.jsonl`). Đóng trình duyệt, mở lại vẫn tiếp tục được.
+- Nếu mỗi người chấm trên máy riêng: chạy tool trên máy mình (cần repo + `data/phase2_items.csv`), xong gửi file `annotations/phase2_<tên>.csv` để gom vào thư mục `annotations/` của máy chạy notebook.
+
+**Hướng dẫn chấm** (cũng hiển thị trong tool): chấm bản dịch theo **nghĩa của câu nguồn**; câu đích chỉ để tham khảo; bản dịch khác chữ nhưng đúng nghĩa vẫn được điểm cao; chấm độc lập.
 
 | Điểm | Mô tả |
 |---|---|
@@ -416,51 +432,22 @@ md(r'''
 | 33 | Giữ được vài ý, nhưng có lỗi nghĩa nghiêm trọng hoặc thiếu ý lớn |
 | 66 | Đa số ý đúng, có lỗi ngữ pháp / dùng từ hoặc lỗi nghĩa nhỏ |
 | 100 | Nghĩa hoàn hảo, ngữ pháp tự nhiên như người bản xứ |
-
-Quy tắc: chấm **độc lập** (không bàn bạc), không xem tên hệ thống, dùng toàn thang điểm, có thể ghi chú lỗi ở cột `comment`. Ưu tiên **độ chính xác về nghĩa** hơn độ trôi chảy.
 '''),
 code(r'''
-import zlib
-
-def export_sheet(name):
-    path = ANN_DIR / f"phase2_{name}.csv"
-    if path.exists():
-        print(f"• {path} đã tồn tại — không ghi đè."); return
-    cols = ["item_id", "src"] + (["ref"] if SHOW_REFERENCE_TO_ANNOTATORS else []) + ["mt"]
-    sheet = items[cols].sample(frac=1, random_state=zlib.crc32(name.encode()))   # thứ tự khác nhau cho mỗi người
-    sheet = sheet.rename(columns={"src": "source_vi", "ref": "reference_en", "mt": "translation_en"})
-    sheet["score_0_100"] = ""
-    sheet["comment"] = ""
-    sheet.to_csv(path, index=False, encoding="utf-8-sig")   # utf-8-sig để Excel đọc đúng tiếng Việt
-    print(f"✓ Đã tạo {path}")
-
-for a in ANNOTATORS:
-    export_sheet(a)
+# Xem tiến độ chấm (chạy lại ô này bất kỳ lúc nào)
+_w, _ = mp.load_annotations(ANN_DIR, items.item_id, ANNOTATORS, min_scored=0)
+print("Lệnh mở tool:  python annotation_tool/server.py   ->  http://127.0.0.1:8765\n")
+print(_w.notna().sum().rename("đã chấm").to_frame().assign(tổng=len(items)) if _w.shape[1] else "Chưa có ai chấm.")
 '''),
-md("## 4. Đọc phiếu chấm & tính IAA"),
+md("## 4. Đọc dữ liệu từ tool chấm điểm & tính IAA"),
 code(r'''
-def load_annotations():
-    frames = {}
-    for a in ANNOTATORS:
-        p = ANN_DIR / f"phase2_{a}.csv"
-        if not p.exists():
-            continue
-        d = pd.read_csv(p, encoding="utf-8-sig")
-        s = pd.to_numeric(d["score_0_100"], errors="coerce")
-        if s.notna().sum() == 0:
-            continue
-        bad = s[(s < 0) | (s > 100)]
-        assert bad.empty, f"{a}: điểm ngoài khoảng 0–100 ở item {d.item_id[bad.index].tolist()}"
-        frames[a] = pd.Series(s.values, index=d.item_id)
-    return pd.DataFrame(frames).reindex(items.item_id)
-
-wide = load_annotations()
+wide, ann_comments = mp.load_annotations(ANN_DIR, items.item_id, ANNOTATORS, min_scored=MIN_SCORED)
 SIMULATED_HUMAN = False
-print("Phiếu đã có điểm:", list(wide.columns))
+print("Người chấm có điểm:", list(wide.columns))
 
 if wide.shape[1] < 2:
     if not DEMO_MODE:
-        raise SystemExit("Chưa đủ ≥2 phiếu chấm. Hãy chấm xong rồi chạy lại, hoặc đặt DEMO_MODE=True để thử code.")
+        raise SystemExit("Chưa đủ ≥2 người chấm. Hãy chấm bằng annotation_tool rồi chạy lại, hoặc đặt DEMO_MODE=True để thử code.")
     # ---------- GIẢ LẬP (chỉ để thử code) ----------
     SIMULATED_HUMAN = True
     print("⚠ DEMO_MODE: điểm người được GIẢ LẬP từ chrF + nhiễu. KHÔNG dùng để báo cáo!")
@@ -468,10 +455,25 @@ if wide.shape[1] < 2:
     base = np.array([CHRF().sentence_score(h, [r]).score for h, r in zip(items.mt, items.ref)])
     rng = np.random.default_rng(SEED)
     wide = pd.DataFrame({a: np.clip(base + rng.normal(0, 12, len(base)) + rng.normal(0, 5), 0, 100)
-                         for a in ANNOTATORS}, index=items.item_id)
+                         for a in ["demo1", "demo2", "demo3"]}, index=items.item_id)
 
-print("Số mục còn thiếu điểm theo từng người:\n", wide.isna().sum())
+missing = wide.isna().sum()
+print("Số câu còn thiếu điểm theo từng người:\n", missing.to_string())
+if missing.any():
+    print("⚠ Có câu chưa chấm đủ: IAA (Krippendorff α) vẫn tính được với dữ liệu thiếu; ICC chỉ dùng câu đủ điểm; "
+          "điểm người gộp = trung bình các điểm hiện có.")
 wide.describe()
+'''),
+code(r'''
+# Các câu người chấm đánh dấu câu đích sai (REF_SAI) -> cân nhắc loại khỏi phân tích
+ref_bad = ann_comments[ann_comments.comment.str.contains("REF_SAI", case=False)]
+print(f"{ref_bad.item_id.nunique()} câu bị đánh dấu REF_SAI")
+display(ref_bad.merge(items[["item_id", "src", "ref"]], on="item_id"))
+EXCLUDE_REF_BAD = False   # True = loại các câu này khỏi toàn bộ phân tích phía sau
+if EXCLUDE_REF_BAD and len(ref_bad):
+    keep = ~items.item_id.isin(ref_bad.item_id)
+    items, wide = items[keep].reset_index(drop=True), wide.loc[items.item_id[keep]]
+    print("Còn lại", len(items), "câu")
 '''),
 code(r'''
 iaa = mp.inter_annotator_agreement(wide)
@@ -509,67 +511,123 @@ HUMAN_COL = "human_z"   # điểm người đã z-normalize theo người chấm
 r_hum = mp.human_correlation(M_real, items[HUMAN_COL])
 r_hum.sort_values("r_hum", ascending=False)
 '''),
-md("## 6. LLM làm hỏng bản tham chiếu tiếng Anh theo 6 mức"),
+md(r'''
+## 6. LLM làm hỏng bản tham chiếu tiếng Anh — zero-shot & few-shot
+
+| Chế độ | Prompt gửi cho LLM |
+|---|---|
+| `zero` | Định nghĩa 6 mức (`mp.LEVEL_SPECS`) + câu cần làm hỏng |
+| `few`  | **Giống hệt** `zero` + các câu hỏng mẫu do nhóm tự viết (chỉ cho một số mức) |
+
+Hai chế độ chỉ khác nhau ở phần ví dụ, nên chênh lệch MC phản ánh đúng tác dụng của ví dụ few-shot.
+
+**Trước khi chạy few-shot:** mở `prompts/fewshot_vi_en.json`, thay các dòng `TODO` bằng ví dụ thật. Mỗi ví dụ có `src` (tiếng Việt), `ref` (bản dịch đúng) và `levels` (chỉ các mức muốn minh hoạ, vd `"0"`, `"3"`, `"5"`). Dùng câu **ngoài** tập đánh giá. Sửa ví dụ thì cache tự sinh lại kết quả few-shot.
+'''),
 code(r'''
-if DRY_RUN:
-    corruptor = mp.RuleCorruptor(seed=SEED, vocab=" ".join(items.ref).split())
-else:
-    corruptor = mp.LLMCorruptor(mp.LLMClient(LLM_CFG),
-                                cache_path=CACHE_DIR / f"corrupt_vi-en_{LLM_CFG.model.replace('/', '_')}.jsonl",
-                                src_lang=SRC_LANG, tgt_lang=TGT_LANG)
-# item_id ở đây = vị trí dòng trong `items` (khớp thứ tự M_real, cần cho bootstrap)
+CORRUPT_MODES = ["zero", "few"]                 # bỏ "few" nếu chưa viết ví dụ
+FEWSHOT_PATH  = Path("prompts/fewshot_vi_en.json")
+
+# item_id trong dữ liệu tổng hợp = vị trí dòng trong `items` (khớp thứ tự M_real, cần cho bootstrap)
 items = items.reset_index(drop=True)
-syn = corruptor.corrupt(items.src.tolist(), items.ref.tolist())
-syn.to_csv(DATA_DIR / f"phase2_synthetic{'_dryrun' if DRY_RUN else ''}.csv", index=False)
+fewshot = mp.load_fewshot_examples(FEWSHOT_PATH) if ("few" in CORRUPT_MODES and not DRY_RUN) else None
 
-ex = syn[syn.item_id == 0]
-print("SRC:", ex.src.iloc[0]); print("REF:", ex.ref.iloc[0], "\n")
-for _, r in ex.iterrows():
-    print(f"[{r.level}] {r.hyp}")
+# Xem prompt thực tế gửi cho LLM ở từng chế độ (câu đầu tiên)
+for mode in CORRUPT_MODES:
+    print(f"==================== PROMPT [{mode}] ====================")
+    print(mp._corrupt_user_prompt(items.src[0], items.ref[0], SRC_LANG, TGT_LANG,
+                                  fewshot if mode == "few" else None))
 '''),
 code(r'''
-syn["len_ratio"] = syn.hyp.str.len() / syn.ref.str.len()
-syn["identical_to_ref"] = syn.hyp.str.strip() == syn.ref.str.strip()
-syn.groupby("level")[["len_ratio", "identical_to_ref"]].mean()
-'''),
-md("## 7. Metric trên dữ liệu tổng hợp → `r_syn` → MC"),
-code(r'''
-print("Tính metric trên dữ liệu tổng hợp:")
-M_syn = mp.compute_metrics(syn.hyp, syn.ref, syn.src, metrics=METRICS, **METRIC_KW)
-syn_scored = pd.concat([syn.reset_index(drop=True), M_syn], axis=1)
-syn_scored.to_csv(RES_DIR / f"phase2_metrics_syn{'_dryrun' if DRY_RUN else ''}.csv", index=False)
-METRIC_COLS = [c for c in METRIC_COLS if c in M_syn.columns]
+syn_by_mode = {}
+for mode in CORRUPT_MODES:
+    print(f"\n### Làm hỏng câu — chế độ {mode}")
+    if DRY_RUN:   # dry-run: luật thay LLM (2 chế độ chỉ khác seed), chỉ để thử code
+        corruptor = mp.RuleCorruptor(seed=SEED + CORRUPT_MODES.index(mode), vocab=" ".join(items.ref).split())
+    else:
+        corruptor = mp.LLMCorruptor(mp.LLMClient(LLM_CFG),
+                                    cache_path=CACHE_DIR / f"corrupt_vi-en_{LLM_CFG.model.replace('/', '_')}.jsonl",
+                                    src_lang=SRC_LANG, tgt_lang=TGT_LANG,
+                                    mode=mode, fewshot_examples=fewshot if mode == "few" else None)
+    syn = corruptor.corrupt(items.src.tolist(), items.ref.tolist())
+    syn["mode"] = mode
+    syn.to_csv(DATA_DIR / f"phase2_synthetic_{mode}{'_dryrun' if DRY_RUN else ''}.csv", index=False)
+    syn_by_mode[mode] = syn
 
-display(mp.level_monotonicity(syn_scored, METRIC_COLS))
-mp.plot_levels(syn_scored, METRIC_COLS, "PhoMT vi→en: điểm metric theo mức làm hỏng");
+# So sánh 1 câu qua 6 mức giữa các chế độ
+i0 = 0
+print("\nSRC:", items.src[i0]); print("REF:", items.ref[i0])
+pd.DataFrame({m: d[d.item_id == i0].set_index("level").hyp for m, d in syn_by_mode.items()})
 '''),
 code(r'''
-r_syn = mp.synthetic_correlation(syn_scored, METRIC_COLS)
-table = r_hum.join(r_syn).loc[METRIC_COLS]
-table["rank_hum"] = table.r_hum.rank(ascending=False).astype(int)
-table["rank_syn"] = table.r_syn.rank(ascending=False).astype(int)
+# Kiểm tra chất lượng sinh dữ liệu theo từng chế độ
+qc = []
+for mode, syn in syn_by_mode.items():
+    q = pd.DataFrame({"level": syn.level,
+                      "len_ratio": syn.hyp.str.len() / syn.ref.str.len(),
+                      "identical_to_ref": syn.hyp.str.strip() == syn.ref.str.strip()}).groupby("level").mean()
+    qc.append(q.add_prefix(f"{mode}_"))
+pd.concat(qc, axis=1)
+'''),
+md("## 7. Metric trên dữ liệu tổng hợp → `r_syn` → MC (cho từng chế độ)"),
+code(r'''
+syn_scored_by_mode, r_syn_by_mode = {}, {}
+for mode, syn in syn_by_mode.items():
+    print(f"\n### Tính metric — chế độ {mode}")
+    M_syn = mp.compute_metrics(syn.hyp, syn.ref, syn.src, metrics=METRICS, **METRIC_KW)
+    sc = pd.concat([syn.reset_index(drop=True), M_syn], axis=1)
+    sc.to_csv(RES_DIR / f"phase2_metrics_syn_{mode}{'_dryrun' if DRY_RUN else ''}.csv", index=False)
+    syn_scored_by_mode[mode] = sc
+    METRIC_COLS = [c for c in METRIC_COLS if c in M_syn.columns]
+
+for mode, sc in syn_scored_by_mode.items():
+    print(f"\nĐơn điệu theo mức hỏng — {mode}")
+    display(mp.level_monotonicity(sc, METRIC_COLS))
+    mp.plot_levels(sc, METRIC_COLS, f"PhoMT vi→en ({mode}-shot): điểm metric theo mức làm hỏng"); plt.show()
+'''),
+code(r'''
+table = r_hum.loc[METRIC_COLS].copy()
+mc_by_mode = {}
+for mode, sc in syn_scored_by_mode.items():
+    rs = mp.synthetic_correlation(sc, METRIC_COLS)
+    r_syn_by_mode[mode] = rs
+    table[f"r_syn_{mode}"] = rs.r_syn
+    table[f"r_syn_pooled_{mode}"] = rs.r_syn_pooled
+    mc_by_mode[mode] = mp.meta_correlation(table.r_hum, rs.r_syn)
 table["family"] = [mp.METRIC_FAMILY.get(m, "?") for m in table.index]
 display(table.sort_values("r_hum", ascending=False))
 
-mc = mp.meta_correlation(table.r_hum, table.r_syn)
-ci = mp.bootstrap_mc(M_real[METRIC_COLS], items[HUMAN_COL].values, syn_scored, METRIC_COLS, n_boot=1000, seed=SEED)
-print(json.dumps(mc, indent=1)); print(ci)
-print("MC (r_syn pooled):", mp.meta_correlation(table.r_hum, table.r_syn_pooled)["MC_spearman"])
+mc_table = pd.DataFrame(mc_by_mode).T
+display(mc_table[["n_metrics", "MC_spearman", "p_spearman", "MC_kendall", "MC_pearson"]])
 '''),
 code(r'''
-fig, axes = plt.subplots(1, 2, figsize=(15, 6))
-mp.plot_mc(table, f"PhoMT vi→en — MC Spearman = {mc['MC_spearman']:.3f}  "
-                  f"[{ci['CI95_low']:.2f}, {ci['CI95_high']:.2f}]", ax=axes[0])
-table[["r_hum", "r_syn"]].sort_values("r_hum").plot.barh(ax=axes[1])
-axes[1].set_title("r_hum vs r_syn theo metric"); axes[1].grid(alpha=.3)
+# Bootstrap CI95 — dùng CÙNG mẫu resample cho mọi chế độ -> so sánh cặp zero vs few công bằng
+ci_table = mp.bootstrap_mc_multi(M_real[METRIC_COLS], items[HUMAN_COL].values,
+                                 {m: syn_scored_by_mode[m] for m in CORRUPT_MODES}, METRIC_COLS,
+                                 n_boot=1000, seed=SEED)
+display(ci_table)
+if len(CORRUPT_MODES) > 1:
+    d = ci_table.iloc[-1]
+    verdict = "có ý nghĩa" if (d.CI95_low > 0 or d.CI95_high < 0) else "CHƯA có ý nghĩa thống kê (CI chứa 0)"
+    print(f"Chênh lệch MC (few − zero) = {d.MC_mean:+.3f}, CI95 [{d.CI95_low:+.3f}, {d.CI95_high:+.3f}] -> {verdict}")
+'''),
+code(r'''
+fig, axes = plt.subplots(1, len(CORRUPT_MODES), figsize=(7.5 * len(CORRUPT_MODES), 6), squeeze=False)
+for ax, mode in zip(axes[0], CORRUPT_MODES):
+    c = ci_table.loc[mode]
+    mp.plot_mc(table, f"PhoMT vi→en, {mode}-shot — MC = {mc_by_mode[mode]['MC_spearman']:.3f} "
+                      f"[{c.CI95_low:.2f}, {c.CI95_high:.2f}]", y=f"r_syn_{mode}", ax=ax)
 plt.tight_layout()
 SUF = ("_dryrun" if DRY_RUN else "") + ("_demo" if SIMULATED_HUMAN else "")
 fig.savefig(RES_DIR / f"phase2_mc{SUF}.png", dpi=150)
 
 table.to_csv(RES_DIR / f"phase2_correlations{SUF}.csv")
-json.dump({**mc, **ci, "n_items": len(items), "human_col": HUMAN_COL, "simulated_human": SIMULATED_HUMAN, "dry_run": DRY_RUN,
+ci_table.to_csv(RES_DIR / f"phase2_mc_ci{SUF}.csv")
+json.dump({"mc_by_mode": mc_by_mode, "ci": ci_table.reset_index().to_dict("records"),
+           "n_items": len(items), "human_col": HUMAN_COL, "simulated_human": SIMULATED_HUMAN, "dry_run": DRY_RUN,
            "annotators": list(wide.columns), "systems": AVAILABLE_SYSTEMS,
            "krippendorff_alpha": iaa["krippendorff_alpha_interval"],
+           "fewshot_file": str(FEWSHOT_PATH) if "few" in CORRUPT_MODES else None,
+           "n_fewshot_examples": len(fewshot) if fewshot else 0,
            "llm": None if DRY_RUN else f"{LLM_CFG.provider}/{LLM_CFG.model}"},
           open(RES_DIR / f"phase2_mc{SUF}.json", "w"), indent=2, default=float)
 '''),
@@ -577,18 +635,22 @@ md("## 8. Độ vững: MC theo từng người chấm & theo 7 metric đại di
 code(r'''
 # Nếu MC chỉ cao với 1 người chấm mà thấp với người khác -> kết luận phụ thuộc người chấm
 rows = []
-for a in wide.columns:
-    h = wide[a].reindex(items.item_id).values
-    ok = ~np.isnan(h)
-    rh = mp.human_correlation(M_real[METRIC_COLS][ok].reset_index(drop=True), h[ok])["r_hum"]
-    rows.append({"human_source": a, **{k: v for k, v in mp.meta_correlation(rh, table.r_syn).items() if k.startswith("MC")}})
-rows.append({"human_source": "mean z (chính)", **{k: v for k, v in mc.items() if k.startswith("MC")}})
+for a in list(wide.columns) + ["mean z (chính)"]:
+    if a == "mean z (chính)":
+        rh = table.r_hum
+    else:
+        h = wide[a].reindex(items.item_id).values
+        ok = ~np.isnan(h)
+        rh = mp.human_correlation(M_real[METRIC_COLS][ok].reset_index(drop=True), h[ok])["r_hum"]
+    rows.append({"human_source": a, **{f"MC_{m}": mp.meta_correlation(rh, table[f"r_syn_{m}"])["MC_spearman"]
+                                       for m in CORRUPT_MODES}})
 display(pd.DataFrame(rows).set_index("human_source"))
 
 CORE = [m for m in ["BLEU", "ROUGE-L", "chrF", "METEOR", "BERTScore-F1", "COMET", "BLEURT"] if m in table.index]
-print("MC trên 7 metric đại diện:", mp.meta_correlation(table.loc[CORE, "r_hum"], table.loc[CORE, "r_syn"]))
+for m in CORRUPT_MODES:
+    print(f"MC trên 7 metric đại diện ({m}):", round(mp.meta_correlation(table.loc[CORE, "r_hum"], table.loc[CORE, f"r_syn_{m}"])["MC_spearman"], 4))
 '''),
-md("## 9. So sánh với Giai đoạn 1 (WMT24)"),
+md("## 9. So sánh với Giai đoạn 1 (WMT24, zero-shot)"),
 code(r'''
 P1_LANG = "en-de"
 p1_path = RES_DIR / f"phase1_correlations_{P1_LANG}{'_dryrun' if DRY_RUN else ''}.csv"
@@ -597,30 +659,33 @@ if not p1_path.exists():
 else:
     p1 = pd.read_csv(p1_path, index_col=0)
     p1_mc = json.load(open(RES_DIR / f"phase1_mc_{P1_LANG}{'_dryrun' if DRY_RUN else ''}.json"))
-    both = p1[["r_hum", "r_syn"]].add_prefix("GĐ1_").join(table[["r_hum", "r_syn"]].add_prefix("GĐ2_"), how="inner")
+    both = p1[["r_hum", "r_syn"]].rename(columns={"r_syn": "r_syn_zero"}).add_prefix("GĐ1_").join(
+        table[["r_hum"] + [f"r_syn_{m}" for m in CORRUPT_MODES]].add_prefix("GĐ2_"), how="inner")
     display(both)
 
-    summary = pd.DataFrame({
-        "GĐ1 WMT24 " + P1_LANG: [p1_mc["MC_spearman"], p1_mc["CI95_low"], p1_mc["CI95_high"], p1_mc["MC_kendall"]],
-        "GĐ2 PhoMT vi-en":       [mc["MC_spearman"], ci["CI95_low"], ci["CI95_high"], mc["MC_kendall"]],
-    }, index=["MC Spearman", "CI95 low", "CI95 high", "MC Kendall"])
-    display(summary)
+    summary = {"GĐ1 WMT24 " + P1_LANG + " (zero)": [p1_mc["MC_spearman"], p1_mc["CI95_low"], p1_mc["CI95_high"], p1_mc["MC_kendall"]]}
+    for m in CORRUPT_MODES:
+        summary[f"GĐ2 PhoMT vi-en ({m})"] = [mc_by_mode[m]["MC_spearman"], ci_table.loc[m, "CI95_low"],
+                                              ci_table.loc[m, "CI95_high"], mc_by_mode[m]["MC_kendall"]]
+    display(pd.DataFrame(summary, index=["MC Spearman", "CI95 low", "CI95 high", "MC Kendall"]))
 
     from scipy import stats
-    print("Thứ hạng metric theo người chấm có ổn định giữa 2 giai đoạn? Spearman(r_hum GĐ1, r_hum GĐ2) =",
-          round(stats.spearmanr(both["GĐ1_r_hum"], both["GĐ2_r_hum"]).statistic, 3))
-    print("Thứ hạng metric theo dữ liệu tổng hợp ổn định? Spearman(r_syn GĐ1, r_syn GĐ2) =",
-          round(stats.spearmanr(both["GĐ1_r_syn"], both["GĐ2_r_syn"]).statistic, 3))
+    print("Spearman(r_hum GĐ1, r_hum GĐ2) =", round(stats.spearmanr(both["GĐ1_r_hum"], both["GĐ2_r_hum"]).statistic, 3))
+    for m in CORRUPT_MODES:
+        print(f"Spearman(r_syn GĐ1 zero, r_syn GĐ2 {m}) =",
+              round(stats.spearmanr(both["GĐ1_r_syn_zero"], both[f"GĐ2_r_syn_{m}"]).statistic, 3))
 
-    fig, axes = plt.subplots(1, 2, figsize=(15, 6), sharex=True, sharey=True)
-    mp.plot_mc(p1.loc[both.index], f"GĐ1 WMT24 {P1_LANG} — MC={p1_mc['MC_spearman']:.2f}", ax=axes[0])
-    mp.plot_mc(table.loc[both.index], f"GĐ2 PhoMT vi→en — MC={mc['MC_spearman']:.2f}", ax=axes[1])
+    fig, axes = plt.subplots(1, 1 + len(CORRUPT_MODES), figsize=(7 * (1 + len(CORRUPT_MODES)), 6), sharex=True, sharey=True)
+    mp.plot_mc(p1.loc[both.index], f"GĐ1 WMT24 {P1_LANG} (zero) — MC={p1_mc['MC_spearman']:.2f}", ax=axes[0])
+    for ax, m in zip(axes[1:], CORRUPT_MODES):
+        mp.plot_mc(table.loc[both.index], f"GĐ2 vi→en ({m}) — MC={mc_by_mode[m]['MC_spearman']:.2f}", y=f"r_syn_{m}", ax=ax)
     plt.tight_layout(); fig.savefig(RES_DIR / "phase1_vs_phase2.png", dpi=150)
 '''),
 md(r'''
 ## Ghi chú cho báo cáo
 
-- Báo cáo đầy đủ: số câu, các hệ thống dịch, LLM dùng để làm hỏng (tên + phiên bản), số người chấm, **Krippendorff α / ICC**, MC (Spearman + Kendall + CI95).
+- Báo cáo đầy đủ: số câu, các hệ thống dịch, LLM dùng để làm hỏng (tên + phiên bản), số người chấm, **Krippendorff α / ICC**, MC (Spearman + Kendall + CI95) cho **cả zero-shot và few-shot**.
+- Few-shot: ghi rõ số ví dụ, các mức được minh hoạ, và đính kèm file `prompts/fewshot_vi_en.json` trong phụ lục. Kết luận "few-shot tốt hơn" chỉ đứng được khi CI95 của hiệu số (few − zero) không chứa 0.
 - Khác biệt so với GĐ1: điểm người ở GĐ1 là **MQM chuyên gia**, ở GĐ2 là **DA 0–100 do nhóm tự chấm** → `r_hum` GĐ2 nhiễu hơn; so sánh MC nên nhìn vào xu hướng, không so tuyệt đối.
 - Với ~120 câu và ~13 metric, CI của MC sẽ rộng — đó là giới hạn cần nêu rõ.
 - Nếu kết quả DEMO_MODE / DRY_RUN còn trong thư mục `results/`, đừng nhầm với kết quả thật (file có hậu tố `_dryrun` / `_demo`).
