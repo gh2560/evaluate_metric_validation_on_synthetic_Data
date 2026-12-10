@@ -1,0 +1,747 @@
+"""
+mc_pipeline.py — Code dùng chung cho 2 giai đoạn kiểm chứng metric bằng dữ liệu tổng hợp.
+
+Pipeline:
+    1. Có tập (src, mt, ref, human_score)
+    2. Tính các metric tự động trên (mt, ref)               -> bảng điểm M[metric, segment]
+    3. r_hum[m]  = Spearman(M[m], human_score)                -> vector r_hum (1 giá trị / metric)
+    4. LLM làm hỏng bản dịch theo 6 mức (0 = không lỗi ... 5 = hỏng nặng)
+    5. Tính lại metric trên các bản bị làm hỏng so với ref     -> M_syn[metric, (segment, level)]
+    6. r_syn[m]  = Spearman(M_syn[m], -level)                 -> vector r_syn
+    7. MC        = Spearman(r_hum, r_syn)  (tương quan giữa 2 vector, trên tập các metric)
+
+Mọi metric "nặng" (BERTScore, COMET, BLEURT) đều được bọc try/except: nếu thiếu thư viện
+hoặc thiếu GPU thì metric đó bị bỏ qua kèm cảnh báo, pipeline vẫn chạy.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import random
+import re
+import time
+import warnings
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Dict, Iterable, List, Optional, Sequence
+
+import numpy as np
+import pandas as pd
+from scipy import stats
+
+N_LEVELS = 6  # mức 0..5
+
+LANG_NAMES = {
+    "en": "English", "de": "German", "es": "Spanish", "vi": "Vietnamese",
+    "zh": "Chinese", "ja": "Japanese", "fr": "French", "ru": "Russian", "cs": "Czech",
+}
+
+
+def hf_dataset_file(repo_id: str, filename: str, cache_dir: str | Path = "cache/hf") -> Path:
+    """Tải 1 file từ dataset HuggingFace. Thử huggingface_hub trước, lỗi thì tải trực tiếp qua HTTP."""
+    try:
+        from huggingface_hub import hf_hub_download
+        return Path(hf_hub_download(repo_id, filename, repo_type="dataset"))
+    except Exception as e:
+        print(f"hf_hub_download lỗi ({type(e).__name__}), tải trực tiếp qua HTTP...")
+    import urllib.request
+    dest = Path(cache_dir) / repo_id.replace("/", "__") / filename
+    if not dest.exists():
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        url = f"https://huggingface.co/datasets/{repo_id}/resolve/main/{filename}"
+        tmp = dest.with_suffix(dest.suffix + ".part")
+        urllib.request.urlretrieve(url, tmp)
+        tmp.rename(dest)
+    return dest
+
+
+def seed_everything(seed: int = 42) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    try:
+        import torch
+        torch.manual_seed(seed)
+    except Exception:
+        pass
+
+
+# =============================================================================
+# 1. METRICS
+# =============================================================================
+_WORD_RE = re.compile(r"\w+", re.UNICODE)
+
+
+class _UnicodeTokenizer:
+    """Tokenizer cho rouge_score: tokenizer mặc định của rouge_score xoá ký tự
+    không phải [a-z0-9] -> làm mất chữ có dấu (ä, ö, ü, tiếng Việt...)."""
+
+    def tokenize(self, text: str) -> List[str]:
+        return _WORD_RE.findall(text.lower())
+
+
+def _device() -> str:
+    try:
+        import torch
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    except Exception:
+        return "cpu"
+
+
+def metric_bleu(hyps, refs, **_):
+    from sacrebleu.metrics import BLEU
+    m = BLEU(effective_order=True)
+    return {"BLEU": [m.sentence_score(h, [r]).score for h, r in zip(hyps, refs)]}
+
+
+def metric_chrf(hyps, refs, **_):
+    from sacrebleu.metrics import CHRF
+    c, cpp = CHRF(), CHRF(word_order=2)
+    return {
+        "chrF": [c.sentence_score(h, [r]).score for h, r in zip(hyps, refs)],
+        "chrF++": [cpp.sentence_score(h, [r]).score for h, r in zip(hyps, refs)],
+    }
+
+
+def metric_ter(hyps, refs, **_):
+    from sacrebleu.metrics import TER
+    t = TER()
+    # Đổi dấu để "cao hơn = tốt hơn" như mọi metric khác
+    return {"-TER": [-t.sentence_score(h, [r]).score for h, r in zip(hyps, refs)]}
+
+
+def metric_rouge(hyps, refs, **_):
+    from rouge_score import rouge_scorer
+    sc = rouge_scorer.RougeScorer(["rouge1", "rouge2", "rougeL"], tokenizer=_UnicodeTokenizer())
+    out = {"ROUGE-1": [], "ROUGE-2": [], "ROUGE-L": []}
+    for h, r in zip(hyps, refs):
+        s = sc.score(r, h)
+        out["ROUGE-1"].append(s["rouge1"].fmeasure)
+        out["ROUGE-2"].append(s["rouge2"].fmeasure)
+        out["ROUGE-L"].append(s["rougeL"].fmeasure)
+    return out
+
+
+def metric_meteor(hyps, refs, **_):
+    import nltk
+    from nltk.translate.meteor_score import meteor_score
+    for pkg in ("wordnet", "omw-1.4"):
+        try:
+            nltk.data.find(f"corpora/{pkg}")
+        except LookupError:
+            nltk.download(pkg, quiet=True)
+    tok = _UnicodeTokenizer().tokenize
+    return {"METEOR": [meteor_score([tok(r)], tok(h)) for h, r in zip(hyps, refs)]}
+
+
+def metric_bertscore(hyps, refs, tgt_lang="en", bertscore_model=None, batch_size=16, **_):
+    from bert_score import score as bscore
+    kw = dict(lang=tgt_lang, batch_size=batch_size, device=_device(), verbose=False)
+    if bertscore_model:
+        kw["model_type"] = bertscore_model
+    P, R, F = bscore(list(hyps), list(refs), **kw)
+    return {"BERTScore-P": P.tolist(), "BERTScore-R": R.tolist(), "BERTScore-F1": F.tolist()}
+
+
+_COMET_CACHE: Dict[str, object] = {}
+
+
+def metric_comet(hyps, refs, srcs=None, comet_model="Unbabel/wmt22-comet-da", batch_size=16, **_):
+    from comet import download_model, load_from_checkpoint
+    if comet_model not in _COMET_CACHE:
+        _COMET_CACHE[comet_model] = load_from_checkpoint(download_model(comet_model))
+    model = _COMET_CACHE[comet_model]
+    data = [{"src": s, "mt": h, "ref": r} for s, h, r in zip(srcs, hyps, refs)]
+    gpus = 1 if _device() == "cuda" else 0
+    out = model.predict(data, batch_size=batch_size, gpus=gpus, progress_bar=False)
+    return {"COMET": list(map(float, out.scores))}
+
+
+_BLEURT_CACHE: Dict[str, tuple] = {}
+
+
+def metric_bleurt(hyps, refs, bleurt_model="lucadiliello/BLEURT-20-D12", batch_size=16, **_):
+    """BLEURT-20 bản PyTorch (cần: pip install git+https://github.com/lucadiliello/bleurt-pytorch.git).
+    BLEURT-20 là bản đa ngôn ngữ nên dùng được cho cả tiếng Đức và tiếng Anh."""
+    import torch
+    from bleurt_pytorch import BleurtForSequenceClassification, BleurtTokenizer
+    dev = _device()
+    if bleurt_model not in _BLEURT_CACHE:
+        tok = BleurtTokenizer.from_pretrained(bleurt_model)
+        mdl = BleurtForSequenceClassification.from_pretrained(bleurt_model).to(dev).eval()
+        _BLEURT_CACHE[bleurt_model] = (tok, mdl)
+    tok, mdl = _BLEURT_CACHE[bleurt_model]
+    scores = []
+    with torch.no_grad():
+        for i in range(0, len(hyps), batch_size):
+            enc = tok(list(refs[i:i + batch_size]), list(hyps[i:i + batch_size]),
+                      padding="longest", truncation=True, max_length=512, return_tensors="pt").to(dev)
+            scores.extend(mdl(**enc).logits.flatten().tolist())
+    return {"BLEURT": scores}
+
+
+METRIC_FUNCS: Dict[str, Callable] = {
+    "bleu": metric_bleu,
+    "chrf": metric_chrf,
+    "ter": metric_ter,
+    "rouge": metric_rouge,
+    "meteor": metric_meteor,
+    "bertscore": metric_bertscore,
+    "comet": metric_comet,
+    "bleurt": metric_bleurt,
+}
+
+# Nhóm metric (để tô màu khi vẽ)
+METRIC_FAMILY = {
+    "BLEU": "lexical", "chrF": "lexical", "chrF++": "lexical", "-TER": "lexical",
+    "ROUGE-1": "lexical", "ROUGE-2": "lexical", "ROUGE-L": "lexical", "METEOR": "lexical",
+    "BERTScore-P": "embedding", "BERTScore-R": "embedding", "BERTScore-F1": "embedding",
+    "COMET": "model", "BLEURT": "model",
+}
+
+
+def compute_metrics(
+    hyps: Sequence[str],
+    refs: Sequence[str],
+    srcs: Optional[Sequence[str]] = None,
+    metrics: Iterable[str] = tuple(METRIC_FUNCS),
+    **kwargs,
+) -> pd.DataFrame:
+    """Trả về DataFrame: mỗi cột là một metric, mỗi dòng là một segment.
+    kwargs được chuyển xuống từng metric: tgt_lang, bertscore_model, comet_model, bleurt_model, batch_size."""
+    hyps, refs = list(map(str, hyps)), list(map(str, refs))
+    srcs = list(map(str, srcs)) if srcs is not None else [""] * len(hyps)
+    assert len(hyps) == len(refs) == len(srcs)
+    cols: Dict[str, list] = {}
+    for name in metrics:
+        fn = METRIC_FUNCS[name]
+        t0 = time.time()
+        try:
+            res = fn(hyps, refs, srcs=srcs, **kwargs)
+            cols.update(res)
+            print(f"  ✓ {name:<10} ({time.time() - t0:5.1f}s) -> {', '.join(res)}")
+        except Exception as e:  # thiếu thư viện / thiếu model / OOM ...
+            warnings.warn(f"Bỏ qua metric '{name}': {type(e).__name__}: {e}")
+            print(f"  ✗ {name:<10} BỎ QUA ({type(e).__name__}: {str(e)[:120]})")
+    return pd.DataFrame(cols)
+
+
+# =============================================================================
+# 2. TƯƠNG QUAN: r_hum, r_syn, MC
+# =============================================================================
+def _spearman(x, y) -> float:
+    x, y = np.asarray(x, float), np.asarray(y, float)
+    if np.std(x) == 0 or np.std(y) == 0:
+        return np.nan
+    return float(stats.spearmanr(x, y).statistic)
+
+
+def human_correlation(metric_df: pd.DataFrame, human: Sequence[float]) -> pd.DataFrame:
+    """r_hum: Spearman giữa từng metric và điểm người chấm (segment-level)."""
+    human = np.asarray(human, float)
+    rows = []
+    for m in metric_df.columns:
+        res = stats.spearmanr(metric_df[m].values, human)
+        rows.append({"metric": m, "r_hum": res.statistic, "p_hum": res.pvalue})
+    return pd.DataFrame(rows).set_index("metric")
+
+
+def synthetic_correlation(syn_df: pd.DataFrame, metric_cols: Sequence[str],
+                          item_col: str = "item_id", level_col: str = "level") -> pd.DataFrame:
+    """r_syn: tương quan giữa điểm metric và chất lượng tổng hợp (= -level).
+
+    Trả về 2 biến thể:
+      * r_syn        : 'grouped' — tính Spearman trong từng item (6 bản của cùng 1 câu) rồi lấy trung bình.
+                       Loại bỏ ảnh hưởng độ khó khác nhau giữa các câu -> biến thể chính.
+      * r_syn_pooled : gộp toàn bộ (item, level) rồi tính 1 Spearman.
+    """
+    quality = -syn_df[level_col].astype(float)
+    rows = []
+    for m in metric_cols:
+        per_item = [
+            _spearman(g[m].values, -g[level_col].values)
+            for _, g in syn_df.groupby(item_col) if len(g) >= 3
+        ]
+        rows.append({
+            "metric": m,
+            "r_syn": float(np.nanmean(per_item)),
+            "r_syn_pooled": _spearman(syn_df[m].values, quality.values),
+        })
+    return pd.DataFrame(rows).set_index("metric")
+
+
+def meta_correlation(r_hum: pd.Series, r_syn: pd.Series) -> Dict[str, float]:
+    """MC: tương quan giữa vector r_hum và vector r_syn (mỗi phần tử = 1 metric)."""
+    df = pd.concat([r_hum.rename("h"), r_syn.rename("s")], axis=1).dropna()
+    sp = stats.spearmanr(df.h, df.s)
+    pe = stats.pearsonr(df.h, df.s)
+    kt = stats.kendalltau(df.h, df.s)
+    return {
+        "n_metrics": len(df),
+        "MC_spearman": float(sp.statistic), "p_spearman": float(sp.pvalue),
+        "MC_pearson": float(pe.statistic), "p_pearson": float(pe.pvalue),
+        "MC_kendall": float(kt.statistic), "p_kendall": float(kt.pvalue),
+    }
+
+
+def bootstrap_mc(metric_df: pd.DataFrame, human: Sequence[float], syn_df: pd.DataFrame,
+                 metric_cols: Sequence[str], n_boot: int = 1000, seed: int = 0,
+                 item_col: str = "item_id", syn_variant: str = "r_syn") -> Dict[str, float]:
+    """Khoảng tin cậy 95% cho MC (Spearman) bằng bootstrap trên segment.
+    Giả định: dòng i của metric_df ứng với item_id == i trong syn_df (cùng tập câu)."""
+    rng = np.random.default_rng(seed)
+    human = np.asarray(human, float)
+    n = len(human)
+    groups = {k: g for k, g in syn_df.groupby(item_col)}
+    keys = np.array(sorted(groups))
+    vals = []
+    for _ in range(n_boot):
+        idx = rng.integers(0, n, n)
+        rh = human_correlation(metric_df.iloc[idx].reset_index(drop=True), human[idx])["r_hum"]
+        kidx = rng.choice(keys, len(keys), replace=True)
+        boot_syn = pd.concat([groups[k].assign(**{item_col: j}) for j, k in enumerate(kidx)])
+        rs = synthetic_correlation(boot_syn, metric_cols, item_col=item_col)[syn_variant]
+        cols = [c for c in metric_cols if c in rh.index]
+        vals.append(_spearman(rh[cols].values, rs[cols].values))
+    vals = np.array(vals, float)
+    return {"MC_mean": float(np.nanmean(vals)),
+            "CI95_low": float(np.nanpercentile(vals, 2.5)),
+            "CI95_high": float(np.nanpercentile(vals, 97.5))}
+
+
+def level_monotonicity(syn_df: pd.DataFrame, metric_cols: Sequence[str], level_col="level") -> pd.DataFrame:
+    """Kiểm tra sanity: điểm trung bình của metric có giảm dần theo mức hỏng không."""
+    means = syn_df.groupby(level_col)[list(metric_cols)].mean().T
+    means["monotonic_decreasing"] = means.apply(lambda r: bool(np.all(np.diff(r.values) <= 1e-9)), axis=1)
+    return means
+
+
+# =============================================================================
+# 3. LLM CLIENT (dùng chung cho làm hỏng câu & dịch máy)
+# =============================================================================
+@dataclass
+class LLMConfig:
+    """provider:
+        'openai'    – OpenAI API (OPENAI_API_KEY)
+        'anthropic' – Claude API (ANTHROPIC_API_KEY)
+        'gemini'    – Google Gemini qua endpoint tương thích OpenAI (GEMINI_API_KEY)
+        'openai_compat' – bất kỳ server tương thích OpenAI (vLLM, Ollama, Groq, ...) qua base_url
+    Không bao giờ ghi API key vào notebook: đặt qua biến môi trường hoặc file .env."""
+    provider: str = os.getenv("LLM_PROVIDER", "openai")
+    model: str = os.getenv("LLM_MODEL", "gpt-4o-mini")
+    base_url: Optional[str] = os.getenv("LLM_BASE_URL")
+    api_key_env: Optional[str] = None
+    temperature: float = 0.3
+    max_tokens: int = 2048
+    max_workers: int = 8
+    max_retries: int = 5
+
+
+class LLMClient:
+    def __init__(self, cfg: LLMConfig):
+        self.cfg = cfg
+        p = cfg.provider
+        if p == "anthropic":
+            import anthropic
+            self._client = anthropic.Anthropic(api_key=os.getenv(cfg.api_key_env or "ANTHROPIC_API_KEY"))
+        else:
+            from openai import OpenAI
+            base_url, key_env = cfg.base_url, cfg.api_key_env
+            if p == "gemini":
+                base_url = base_url or "https://generativelanguage.googleapis.com/v1beta/openai/"
+                key_env = key_env or "GEMINI_API_KEY"
+            elif p == "openai":
+                key_env = key_env or "OPENAI_API_KEY"
+            else:  # openai_compat (ollama/vllm/groq...)
+                key_env = key_env or "LLM_API_KEY"
+            self._client = OpenAI(base_url=base_url, api_key=os.getenv(key_env) or "EMPTY")
+
+    def chat(self, system: str, user: str) -> str:
+        last_err = None
+        for attempt in range(self.cfg.max_retries):
+            try:
+                if self.cfg.provider == "anthropic":
+                    r = self._client.messages.create(
+                        model=self.cfg.model, system=system, max_tokens=self.cfg.max_tokens,
+                        temperature=self.cfg.temperature,
+                        messages=[{"role": "user", "content": user}])
+                    return "".join(b.text for b in r.content if getattr(b, "type", "") == "text")
+                r = self._client.chat.completions.create(
+                    model=self.cfg.model, temperature=self.cfg.temperature, max_tokens=self.cfg.max_tokens,
+                    messages=[{"role": "system", "content": system}, {"role": "user", "content": user}])
+                return r.choices[0].message.content or ""
+            except Exception as e:
+                last_err = e
+                time.sleep(min(60, 2 ** attempt + random.random()))
+        raise RuntimeError(f"LLM call failed after {self.cfg.max_retries} retries: {last_err}")
+
+
+class JsonlCache:
+    """Cache kết quả gọi LLM ra file JSONL -> chạy lại notebook không tốn tiền API."""
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.data: Dict[str, dict] = {}
+        if self.path.exists():
+            for line in self.path.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    rec = json.loads(line)
+                    self.data[rec["key"]] = rec["value"]
+
+    @staticmethod
+    def make_key(*parts) -> str:
+        return hashlib.sha1("\x1f".join(map(str, parts)).encode("utf-8")).hexdigest()
+
+    def get(self, key):
+        return self.data.get(key)
+
+    def put(self, key, value):
+        self.data[key] = value
+        with self.path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"key": key, "value": value}, ensure_ascii=False) + "\n")
+
+
+# =============================================================================
+# 4. LÀM HỎNG BẢN DỊCH THEO 6 MỨC
+# =============================================================================
+LEVEL_SPECS = {
+    0: "NO ERRORS. A fluent, fully accurate rewrite that preserves 100% of the meaning "
+       "(light rewording or reordering only; every fact, number, name and nuance kept).",
+    1: "VERY MINOR. Exactly one tiny error that barely affects understanding "
+       "(e.g. a wrong punctuation mark, a slightly unnatural word choice, or a small agreement/inflection error).",
+    2: "MINOR. Two or three minor errors (awkward word choice, small grammar mistakes, a slightly off "
+       "terminology), but the full meaning is still recoverable.",
+    3: "MAJOR. One clear meaning error: e.g. mistranslate a key word, change a number/date/name, "
+       "or omit an important phrase. The rest stays correct and fluent.",
+    4: "SEVERE. Several major errors: multiple meaning changes, omissions and/or unsupported additions. "
+       "A reader would get a substantially wrong idea of the content.",
+    5: "CRITICAL. The sentence is largely wrong: most content is mistranslated, negated or replaced; "
+       "only the general topic or a few words remain. It may still look fluent.",
+}
+
+CORRUPT_SYSTEM = (
+    "You are a translation-quality researcher creating controlled synthetic test data for evaluating "
+    "machine-translation metrics. You rewrite a correct translation into versions with precisely "
+    "controlled amounts of translation errors. You always write in the target language and output only JSON."
+)
+
+CORRUPT_PROMPT_VERSION = "v1"
+
+
+def _corrupt_user_prompt(src: str, ref: str, src_lang: str, tgt_lang: str) -> str:
+    levels = "\n".join(f'  "{k}": {v}' for k, v in LEVEL_SPECS.items())
+    return (
+        f"Source ({LANG_NAMES.get(src_lang, src_lang)}):\n{src}\n\n"
+        f"Correct translation ({LANG_NAMES.get(tgt_lang, tgt_lang)}):\n{ref}\n\n"
+        f"Produce {N_LEVELS} versions of the correct translation, written in "
+        f"{LANG_NAMES.get(tgt_lang, tgt_lang)}, one per severity level. Quality must strictly decrease "
+        f"from level 0 to level 5, and each level must be clearly worse than the previous one:\n{levels}\n\n"
+        "Keep roughly the same length and register as the correct translation. "
+        'Return ONLY a JSON object with keys "0","1","2","3","4","5" mapping to the rewritten strings.'
+    )
+
+
+def _parse_levels(text: str) -> Optional[Dict[int, str]]:
+    m = re.search(r"\{.*\}", text, flags=re.S)
+    if not m:
+        return None
+    try:
+        obj = json.loads(m.group(0))
+        out = {int(k): str(v).strip() for k, v in obj.items()}
+        if all(k in out and out[k] for k in range(N_LEVELS)):
+            return out
+    except Exception:
+        return None
+    return None
+
+
+class LLMCorruptor:
+    def __init__(self, client: LLMClient, cache_path: str | Path, src_lang: str, tgt_lang: str):
+        self.client, self.src_lang, self.tgt_lang = client, src_lang, tgt_lang
+        self.cache = JsonlCache(cache_path)
+
+    def corrupt_one(self, src: str, ref: str) -> Dict[int, str]:
+        key = JsonlCache.make_key(CORRUPT_PROMPT_VERSION, self.client.cfg.provider, self.client.cfg.model,
+                                  self.src_lang, self.tgt_lang, src, ref)
+        hit = self.cache.get(key)
+        if hit:
+            return {int(k): v for k, v in hit.items()}
+        user = _corrupt_user_prompt(src, ref, self.src_lang, self.tgt_lang)
+        for _ in range(3):
+            parsed = _parse_levels(self.client.chat(CORRUPT_SYSTEM, user))
+            if parsed:
+                self.cache.put(key, {str(k): v for k, v in parsed.items()})
+                return parsed
+        raise ValueError("LLM không trả về JSON hợp lệ cho câu: " + ref[:80])
+
+    def corrupt(self, srcs: Sequence[str], refs: Sequence[str]) -> pd.DataFrame:
+        return _run_corruption(self.corrupt_one, srcs, refs, self.client.cfg.max_workers)
+
+
+class RuleCorruptor:
+    """Bộ làm hỏng KHÔNG cần LLM (dựa trên luật) — chỉ dùng để DRY-RUN kiểm tra code.
+    Mức k áp dụng k phép biến đổi ngẫu nhiên (xoá từ, đảo từ, thay số, thay từ lạ...)."""
+
+    def __init__(self, seed: int = 0, vocab: Optional[Sequence[str]] = None):
+        self.rng = random.Random(seed)
+        self.vocab = list(vocab or ["thing", "very", "never", "house", "blue", "seven", "yesterday"])
+
+    def _ops(self, toks: List[str], n_ops: int) -> List[str]:
+        toks = toks[:]
+        for _ in range(n_ops):
+            if len(toks) < 2:
+                toks.append(self.rng.choice(self.vocab))
+                continue
+            op = self.rng.choice(["drop", "swap", "replace", "number", "dup"])
+            i = self.rng.randrange(len(toks))
+            if op == "drop":
+                k = max(1, len(toks) // 8)
+                del toks[i:i + k]
+            elif op == "swap":
+                j = self.rng.randrange(len(toks))
+                toks[i], toks[j] = toks[j], toks[i]
+            elif op == "replace":
+                toks[i] = self.rng.choice(self.vocab)
+            elif op == "number":
+                toks[i] = str(self.rng.randint(2, 999))
+            else:
+                toks.insert(i, toks[i])
+        return toks
+
+    def corrupt_one(self, src: str, ref: str) -> Dict[int, str]:
+        toks = ref.split()
+        out = {0: ref}
+        n_ops = [0, 1, 2, 4, 7, 11]
+        for lvl in range(1, N_LEVELS):
+            out[lvl] = " ".join(self._ops(toks, max(n_ops[lvl], int(n_ops[lvl] * len(toks) / 20))))
+        return out
+
+    def corrupt(self, srcs, refs) -> pd.DataFrame:
+        return _run_corruption(self.corrupt_one, srcs, refs, max_workers=1)
+
+
+def _run_corruption(fn, srcs, refs, max_workers: int) -> pd.DataFrame:
+    """Trả về DataFrame dạng dài: item_id, level, src, ref, hyp (bản đã làm hỏng)."""
+    srcs, refs = list(srcs), list(refs)
+    results: Dict[int, Dict[int, str]] = {}
+    failed = []
+    try:
+        from tqdm.auto import tqdm
+    except Exception:  # pragma: no cover
+        tqdm = lambda x, **k: x  # noqa: E731
+    with ThreadPoolExecutor(max_workers=max_workers) as ex:
+        futs = {ex.submit(fn, s, r): i for i, (s, r) in enumerate(zip(srcs, refs))}
+        for f in tqdm(as_completed(futs), total=len(futs), desc="corrupting"):
+            i = futs[f]
+            try:
+                results[i] = f.result()
+            except Exception as e:
+                failed.append(i)
+                warnings.warn(f"item {i} lỗi: {e}")
+    if failed:
+        print(f"⚠ {len(failed)} câu làm hỏng thất bại, bị loại: {failed[:20]}")
+    rows = [{"item_id": i, "level": lvl, "src": srcs[i], "ref": refs[i], "hyp": txt}
+            for i in sorted(results) for lvl, txt in sorted(results[i].items())]
+    return pd.DataFrame(rows)
+
+
+# =============================================================================
+# 5. DỊCH MÁY (Giai đoạn 2)
+# =============================================================================
+TRANSLATE_SYSTEM = "You are a professional translator. Output only the translation, nothing else."
+
+
+def translate_llm(client: LLMClient, texts: Sequence[str], src_lang="vi", tgt_lang="en",
+                  cache_path: str | Path = "cache/translate.jsonl") -> List[str]:
+    cache = JsonlCache(cache_path)
+
+    def one(t):
+        key = JsonlCache.make_key("tr", client.cfg.provider, client.cfg.model, src_lang, tgt_lang, t)
+        hit = cache.get(key)
+        if hit is not None:
+            return hit
+        out = client.chat(TRANSLATE_SYSTEM,
+                          f"Translate the following {LANG_NAMES[src_lang]} text into {LANG_NAMES[tgt_lang]}.\n\n{t}")
+        out = out.strip().strip('"').strip()
+        cache.put(key, out)
+        return out
+
+    with ThreadPoolExecutor(max_workers=client.cfg.max_workers) as ex:
+        return list(ex.map(one, texts))
+
+
+def translate_hf(texts: Sequence[str], model_name: str, batch_size: int = 16,
+                 src_code: Optional[str] = None, tgt_code: Optional[str] = None,
+                 prefix: str = "", strip_prefix: str = "", max_new_tokens: int = 256) -> List[str]:
+    """Dịch bằng model seq2seq trên HuggingFace.
+    Ví dụ:
+      - 'Helsinki-NLP/opus-mt-vi-en'
+      - 'facebook/nllb-200-distilled-600M' (src_code='vie_Latn', tgt_code='eng_Latn')
+      - 'VietAI/envit5-translation'         (prefix='vi: ', strip_prefix='en: ')"""
+    import torch
+    from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
+    dev = _device()
+    tok = AutoTokenizer.from_pretrained(model_name, **({"src_lang": src_code} if src_code else {}))
+    mdl = AutoModelForSeq2SeqLM.from_pretrained(model_name).to(dev).eval()
+    gen_kw = {"max_new_tokens": max_new_tokens, "num_beams": 4}
+    if tgt_code:
+        gen_kw["forced_bos_token_id"] = tok.convert_tokens_to_ids(tgt_code)
+    outs = []
+    with torch.no_grad():
+        for i in range(0, len(texts), batch_size):
+            batch = [prefix + t for t in texts[i:i + batch_size]]
+            enc = tok(batch, return_tensors="pt", padding=True, truncation=True, max_length=512).to(dev)
+            gen = mdl.generate(**enc, **gen_kw)
+            dec = tok.batch_decode(gen, skip_special_tokens=True)
+            outs.extend(d[len(strip_prefix):].strip() if strip_prefix and d.startswith(strip_prefix) else d.strip()
+                        for d in dec)
+    del mdl
+    if dev == "cuda":
+        torch.cuda.empty_cache()
+    return outs
+
+
+# =============================================================================
+# 6. ĐIỂM NGƯỜI CHẤM & IAA (Giai đoạn 2)
+# =============================================================================
+def krippendorff_alpha_interval(ratings: np.ndarray) -> float:
+    """Krippendorff's alpha (thang interval). ratings: [n_annotators, n_items], NaN = thiếu."""
+    R = np.asarray(ratings, float)
+    pairs_d, n_pairable = [], 0
+    values_all = []
+    Do_num = 0.0
+    for j in range(R.shape[1]):
+        v = R[:, j][~np.isnan(R[:, j])]
+        m = len(v)
+        if m < 2:
+            continue
+        values_all.extend(v)
+        diff = (v[:, None] - v[None, :]) ** 2
+        Do_num += diff.sum() / (m - 1)
+        n_pairable += m
+    if n_pairable < 2:
+        return np.nan
+    values_all = np.array(values_all)
+    Do = Do_num / n_pairable
+    De = ((values_all[:, None] - values_all[None, :]) ** 2).sum() / (n_pairable * (n_pairable - 1))
+    return float(1 - Do / De) if De > 0 else np.nan
+
+
+def icc(ratings: np.ndarray) -> Dict[str, float]:
+    """ICC(2,1) và ICC(2,k) — two-way random, absolute agreement. ratings: [n_items, k_raters], không NaN."""
+    Y = np.asarray(ratings, float)
+    n, k = Y.shape
+    gm = Y.mean()
+    ssr = k * ((Y.mean(1) - gm) ** 2).sum()
+    ssc = n * ((Y.mean(0) - gm) ** 2).sum()
+    sse = ((Y - gm) ** 2).sum() - ssr - ssc
+    msr, msc, mse = ssr / (n - 1), ssc / (k - 1), sse / ((n - 1) * (k - 1))
+    icc21 = (msr - mse) / (msr + (k - 1) * mse + k * (msc - mse) / n)
+    icc2k = (msr - mse) / (msr + (msc - mse) / n)
+    return {"ICC(2,1)": float(icc21), "ICC(2,k)": float(icc2k)}
+
+
+def inter_annotator_agreement(wide: pd.DataFrame) -> Dict[str, object]:
+    """wide: index = item, cột = annotator, giá trị = điểm."""
+    out = {"n_items": int(len(wide)), "n_annotators": int(wide.shape[1])}
+    out["krippendorff_alpha_interval"] = krippendorff_alpha_interval(wide.T.values)
+    full = wide.dropna()
+    if full.shape[1] >= 2 and len(full) >= 3:
+        out.update(icc(full.values))
+    pw = []
+    cols = list(wide.columns)
+    for i in range(len(cols)):
+        for j in range(i + 1, len(cols)):
+            d = wide[[cols[i], cols[j]]].dropna()
+            pw.append({"a": cols[i], "b": cols[j], "n": len(d),
+                       "spearman": stats.spearmanr(d.iloc[:, 0], d.iloc[:, 1]).statistic,
+                       "pearson": stats.pearsonr(d.iloc[:, 0], d.iloc[:, 1]).statistic})
+    out["pairwise"] = pd.DataFrame(pw)
+    out["mean_pairwise_spearman"] = float(out["pairwise"]["spearman"].mean()) if pw else np.nan
+    return out
+
+
+def aggregate_human_scores(wide: pd.DataFrame) -> pd.DataFrame:
+    """Chuẩn hoá z-score theo từng annotator (như WMT) rồi lấy trung bình."""
+    z = (wide - wide.mean()) / wide.std(ddof=0)
+    return pd.DataFrame({"human_raw": wide.mean(axis=1), "human_z": z.mean(axis=1)})
+
+
+# =============================================================================
+# 7. TIỆN ÍCH VẼ
+# =============================================================================
+def plot_mc(table: pd.DataFrame, title: str, x="r_hum", y="r_syn", ax=None):
+    import matplotlib.pyplot as plt
+    colors = {"lexical": "#4C72B0", "embedding": "#55A868", "model": "#C44E52"}
+    ax = ax or plt.subplots(figsize=(7, 6))[1]
+    for m, r in table.iterrows():
+        fam = METRIC_FAMILY.get(m, "lexical")
+        ax.scatter(r[x], r[y], s=70, color=colors[fam], label=fam, edgecolor="k", zorder=3)
+        ax.annotate(m, (r[x], r[y]), textcoords="offset points", xytext=(5, 4), fontsize=9)
+    h, l = ax.get_legend_handles_labels()
+    uniq = dict(zip(l, h))
+    ax.legend(uniq.values(), uniq.keys(), title="Nhóm metric")
+    ax.set_xlabel(f"{x}  (Spearman với điểm người chấm)")
+    ax.set_ylabel(f"{y}  (Spearman với mức hỏng tổng hợp)")
+    ax.set_title(title)
+    ax.grid(alpha=.3)
+    return ax
+
+
+def plot_levels(syn_df: pd.DataFrame, metric_cols: Sequence[str], title=""):
+    import matplotlib.pyplot as plt
+    means = syn_df.groupby("level")[list(metric_cols)].mean()
+    norm = (means - means.min()) / (means.max() - means.min()).replace(0, 1)
+    ax = norm.plot(marker="o", figsize=(9, 5), colormap="tab20")
+    ax.set_xlabel("Mức làm hỏng (0 = không lỗi, 5 = hỏng nặng)")
+    ax.set_ylabel("Điểm trung bình (min-max chuẩn hoá theo metric)")
+    ax.set_title(title or "Điểm metric theo mức làm hỏng")
+    ax.legend(bbox_to_anchor=(1.02, 1), loc="upper left", fontsize=8)
+    ax.grid(alpha=.3)
+    plt.tight_layout()
+    return ax
+
+
+# =============================================================================
+# 8. SELF-TEST: kiểm tra logic tính toán với dữ liệu biết trước đáp án
+# =============================================================================
+def self_test(verbose: bool = True) -> None:
+    rng = np.random.default_rng(0)
+    n = 300
+    human = rng.normal(size=n)
+    mdf = pd.DataFrame({"perfect": human, "anti": -human, "noise": rng.normal(size=n)})
+    rh = human_correlation(mdf, human)["r_hum"]
+    assert abs(rh["perfect"] - 1) < 1e-9 and abs(rh["anti"] + 1) < 1e-9 and abs(rh["noise"]) < 0.2
+
+    rows = []
+    for i in range(50):
+        for lvl in range(N_LEVELS):
+            rows.append({"item_id": i, "level": lvl, "perfect": -lvl + rng.normal() * 1e-3,
+                         "anti": lvl, "noise": rng.normal()})
+    syn = pd.DataFrame(rows)
+    rs = synthetic_correlation(syn, ["perfect", "anti", "noise"])
+    assert rs.loc["perfect", "r_syn"] > 0.99 and rs.loc["anti", "r_syn"] < -0.99
+    assert abs(rs.loc["noise", "r_syn"]) < 0.2
+
+    mc = meta_correlation(pd.Series([.1, .5, .9]), pd.Series([.2, .4, .8]))
+    assert abs(mc["MC_spearman"] - 1) < 1e-9
+    mc = meta_correlation(pd.Series([.1, .5, .9]), pd.Series([.8, .4, .2]))
+    assert abs(mc["MC_spearman"] + 1) < 1e-9
+
+    # IAA: 2 người chấm giống hệt -> alpha = 1
+    A = rng.uniform(0, 100, size=40)
+    assert abs(krippendorff_alpha_interval(np.vstack([A, A])) - 1) < 1e-9
+    assert abs(icc(np.c_[A, A])["ICC(2,1)"] - 1) < 1e-9
+    # Kiểm tra alpha với ví dụ kinh điển (Krippendorff 2011, interval): ~0.849
+    data = np.array([
+        [1, 2, 3, 3, 2, 1, 4, 1, 2, np.nan, np.nan, np.nan],
+        [1, 2, 3, 3, 2, 2, 4, 1, 2, 5, np.nan, 3],
+        [np.nan, 3, 3, 3, 2, 3, 4, 2, 2, 5, 1, np.nan],
+        [1, 2, 3, 3, 2, 4, 4, 1, 2, 5, 1, np.nan],
+    ])
+    a = krippendorff_alpha_interval(data)
+    assert abs(a - 0.849) < 0.01, a
+    if verbose:
+        print("✓ self_test passed: r_hum, r_syn, MC, Krippendorff alpha, ICC đều cho đáp án đúng.")

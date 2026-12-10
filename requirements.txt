@@ -1,0 +1,29 @@
+# Core
+numpy
+pandas
+scipy
+matplotlib
+seaborn
+tqdm
+pyarrow
+huggingface_hub
+
+# Lexical metrics
+sacrebleu>=2.4
+rouge-score
+nltk
+
+# Embedding / model-based metrics
+# RTX 50xx (Blackwell) cần torch >= 2.7 bản CUDA 12.8:
+#   pip install torch --index-url https://download.pytorch.org/whl/cu128
+torch
+transformers
+sentencepiece
+bert-score
+unbabel-comet>=2.2
+bleurt-pytorch @ git+https://github.com/lucadiliello/bleurt-pytorch.git
+
+# LLM clients (chọn 1 cái bạn dùng)
+openai>=1.40
+anthropic
+python-dotenv
