@@ -283,11 +283,14 @@ print("MC trên 7 metric đại diện:", mp.meta_correlation(table.loc[CORE, "r
 # =============================================================================
 nb2 = [
 md(r'''
-# Giai đoạn 2 — Mở rộng sang Việt → Anh trên PhoMT (Hướng B)
+# Giai đoạn 2 — Mở rộng sang Việt → Anh (Hướng B)
 
 Dùng **đúng bộ code đã kiểm chứng ở Giai đoạn 1** (`mc_pipeline.py`) cho cặp **vi→en**:
 
-1. Lấy 100–150 câu từ tập test PhoMT (`ura-hcmut/PhoMT`).
+1. Lấy 100–150 cặp câu Việt–Anh từ một trong các nguồn (biến `DATASET`):
+   - `"phomt"`: tập test PhoMT (`ura-hcmut/PhoMT`), câu dài, nhiều chủ đề;
+   - `"kaggle_envi"`: dataset Kaggle `hungnm/englishvietnamese-translation` (~254k cặp câu ngắn, hội thoại; tiếng Việt phần lớn viết thường);
+   - `"mix"`: chia đều 2 nguồn trên.
 2. Gọi các model dịch (nhiều hệ thống, chất lượng khác nhau → điểm người có độ phân tán).
 3. Mỗi thành viên chấm độc lập (thang 0–100) bằng **tool chấm điểm chạy trên localhost** (`annotation_tool/`).
 4. Tính **IAA** (Krippendorff α, ICC, Spearman từng cặp) → gộp điểm người (z-score theo người chấm).
@@ -318,9 +321,11 @@ pd.set_option("display.float_format", "{:.4f}".format)
 warnings.filterwarnings("ignore", category=FutureWarning)
 
 # ================= CẤU HÌNH =================
-SEED      = 42
+SEED      = 42                       # random seed: cố định -> cùng SEED + DATASET + N_SENT thì mọi máy lấy ra ĐÚNG cùng bộ câu
 SRC_LANG, TGT_LANG = "vi", "en"
-N_SENT    = 120                      # 100–150 câu
+DATASET   = "mix"                    # "phomt" | "kaggle_envi" | "mix" (chia đều 2 nguồn: PhoMT + Kaggle)
+KAGGLE_ENVI_DIR = None               # None = tự tải từ Kaggle; hoặc thư mục chứa en_sents, vi_sents đã tải tay
+N_SENT    = 1000                     # số câu gốc cần chấm ("mix" -> chia đều: 500 PhoMT + 500 Kaggle)
 MIN_WORDS, MAX_WORDS = 8, 50         # độ dài câu nguồn (tiếng Việt, số âm tiết)
 ANNOTATORS = None                    # None = đọc tất cả người chấm có file trong annotations/; hoặc ['an', 'binh', ...]
 MIN_SCORED = 1                       # bỏ người chấm có ít hơn số câu này
@@ -351,22 +356,54 @@ mp.seed_everything(SEED)
 mp.self_test()
 '''),
 LLM_SETUP,
-md("## 1. Lấy mẫu câu từ PhoMT (test split)"),
+md(r'''
+## 1. Lấy mẫu câu song ngữ Việt–Anh
+
+Nguồn dữ liệu chọn bằng `DATASET` ở ô cấu hình. Cột `dataset` trong mẫu ghi lại mỗi câu đến từ nguồn nào (hữu ích khi `"mix"`).
+
+> ⚠ Mẫu, bản dịch và danh sách chấm (`data/phase2_*.csv`) gắn với một nguồn dữ liệu. Muốn **đổi `DATASET`** thì chỉ làm khi **chưa ai bắt đầu chấm**: chuyển các file `data/phase2_*` sang thư mục khác (hoặc xoá) rồi chạy lại từ đây.
+'''),
 code(r'''
-SAMPLE_PATH = DATA_DIR / "phase2_phomt_sample.csv"
-if SAMPLE_PATH.exists():
-    sample = pd.read_csv(SAMPLE_PATH)
-    print("Đã có mẫu, tải lại:", SAMPLE_PATH)
+SAMPLE_PATH = DATA_DIR / "phase2_sample.csv"
+META_PATH   = DATA_DIR / "phase2_meta.json"
+LEGACY_SAMPLE = DATA_DIR / "phase2_phomt_sample.csv"     # tên file của phiên bản cũ (chỉ có PhoMT)
+
+# Cấu hình lấy mẫu của các file đang có trong data/ (dataset, số câu, seed)
+WANT = {"dataset": DATASET, "n_sent": N_SENT, "seed": SEED}
+if META_PATH.exists():
+    existing = json.load(open(META_PATH))
+elif LEGACY_SAMPLE.exists() or (DATA_DIR / "phase2_items.csv").exists():
+    existing = {"dataset": "phomt"}
+elif SAMPLE_PATH.exists():
+    existing = {}
 else:
-    p = mp.hf_dataset_file("ura-hcmut/PhoMT", "PhoMT_test.csv")
-    pho = pd.read_csv(p).dropna()
-    pho = pho.rename(columns={"vi": "src", "en": "ref"})
-    nw = pho.src.str.split().str.len()
-    pho = pho[(nw >= MIN_WORDS) & (nw <= MAX_WORDS)].drop_duplicates("src")
-    sample = pho.sample(N_SENT, random_state=SEED).reset_index(drop=True)
-    sample.insert(0, "item_id", range(len(sample)))
+    existing = None
+if existing is not None:
+    if SAMPLE_PATH.exists() or LEGACY_SAMPLE.exists():   # file cũ thiếu thông tin -> suy từ chính file mẫu
+        existing.setdefault("n_sent", len(pd.read_csv(SAMPLE_PATH if SAMPLE_PATH.exists() else LEGACY_SAMPLE)))
+    diff = {k: (existing[k], v) for k, v in WANT.items() if k in existing and existing[k] != v}
+    if diff:
+        raise RuntimeError(
+            "data/ đang chứa mẫu/bản dịch/danh sách chấm lấy theo cấu hình khác: "
+            + ", ".join(f"{k}: đang có {a} ≠ cấu hình {b}" for k, (a, b) in diff.items()) + ".\n"
+            "Nếu CHƯA ai chấm: chuyển các file data/phase2_* sang thư mục khác (hoặc xoá) rồi chạy lại ô này.\n"
+            "Nếu đã có người chấm: sửa ô cấu hình về đúng giá trị đang có.")
+
+if SAMPLE_PATH.exists() or LEGACY_SAMPLE.exists():
+    sample = pd.read_csv(SAMPLE_PATH if SAMPLE_PATH.exists() else LEGACY_SAMPLE)
+    if "dataset" not in sample:
+        sample["dataset"] = "phomt"
+    print("Đã có mẫu, tải lại:", SAMPLE_PATH if SAMPLE_PATH.exists() else LEGACY_SAMPLE)
+else:
+    sample = mp.sample_parallel(DATASET, N_SENT, MIN_WORDS, MAX_WORDS, seed=SEED,
+                                cache_dir=CACHE_DIR / "kaggle", local_dir=KAGGLE_ENVI_DIR)
     sample.to_csv(SAMPLE_PATH, index=False)
-print(sample.shape)
+json.dump({**(existing or {}), **WANT, "n_sent": len(sample)}, open(META_PATH, "w"))
+
+print(sample.shape, "|", sample.dataset.value_counts().to_dict())
+if (sample.dataset == "kaggle_envi").any():
+    print("ℹ Câu nguồn tiếng Việt của dataset Kaggle phần lớn viết thường (vd 'tom thuyết phục ...'): giữ nguyên, "
+          "người chấm không trừ điểm bản dịch vì chuyện viết hoa của câu nguồn.")
 sample.head()
 '''),
 md("## 2. Gọi model dịch Vi → En"),
@@ -392,10 +429,15 @@ for name, spec in SYSTEMS.items():
     except Exception as e:
         print(f"  ✗ {name} lỗi, bỏ qua: {type(e).__name__}: {e}")
 
-if LLM_CFG.provider == "ollama" and "llm" in SYSTEMS and not DRY_RUN:
-    mp.ollama_unload(LLM_CFG.model)
 AVAILABLE_SYSTEMS = [s for s in SYSTEMS if s in trans.columns and trans[s].notna().all()]
+if LLM_CFG.provider == "ollama" and "llm" in AVAILABLE_SYSTEMS and not DRY_RUN:
+    mp.ollama_unload(LLM_CFG.model)
 print("Hệ thống dùng được:", AVAILABLE_SYSTEMS)
+if not AVAILABLE_SYSTEMS:
+    raise RuntimeError("Không hệ thống dịch nào chạy được — xem các dòng ✗ phía trên (thường do thiếu/lệch phiên bản "
+                       "thư viện, hoặc Ollama chưa chạy). Sửa xong chạy lại ô này; các bản dịch đã có được giữ lại.")
+if len(AVAILABLE_SYSTEMS) < 2:
+    print("⚠ Chỉ có 1 hệ thống dịch -> điểm người ít phân tán, r_hum kém tin cậy. Nên có ≥ 2 hệ thống.")
 trans.head()
 '''),
 code(r'''
@@ -410,8 +452,11 @@ else:
     items = sample.copy()
     items["system"] = sys_assign
     items["mt"] = [trans.loc[trans.item_id == i, s].iloc[0] for i, s in zip(items.item_id, items.system)]
+    items = items[["item_id", "src", "ref", "mt", "system", "dataset"]]
     items.to_csv(ITEMS_PATH, index=False)
-display(items.system.value_counts())
+if "dataset" not in items:
+    items["dataset"] = "phomt"
+display(items.groupby(["dataset", "system"]).size().unstack(fill_value=0))
 items[["src", "mt", "ref", "system"]].head()
 '''),
 md(r'''
@@ -526,7 +571,7 @@ md(r'''
 
 Hai chế độ chỉ khác nhau ở phần ví dụ, nên chênh lệch MC phản ánh đúng tác dụng của ví dụ few-shot.
 
-**Trước khi chạy few-shot:** mở `prompts/fewshot_vi_en.json`, thay các dòng `TODO` bằng ví dụ thật. Mỗi ví dụ có `src` (tiếng Việt), `ref` (bản dịch đúng) và `levels` (chỉ các mức muốn minh hoạ, vd `"0"`, `"3"`, `"5"`). Dùng câu **ngoài** tập đánh giá. Sửa ví dụ thì cache tự sinh lại kết quả few-shot.
+**Ví dụ few-shot:** `prompts/fewshot_vi_en.json` đã có 10 ví dụ và vài mục `TODO` để trống; mục nào còn `TODO` sẽ được bỏ qua. Muốn thêm ví dụ thì thay `TODO` bằng nội dung thật. Mỗi ví dụ có `src` (tiếng Việt), `ref` (bản dịch đúng) và `levels` (chỉ các mức muốn minh hoạ, vd `"0"`, `"3"`, `"5"`). Dùng câu **ngoài** tập đánh giá. Sửa ví dụ thì cache tự sinh lại kết quả few-shot.
 '''),
 code(r'''
 CORRUPT_MODES = ["zero", "few"]                 # bỏ "few" nếu chưa viết ví dụ
@@ -589,7 +634,7 @@ for mode, syn in syn_by_mode.items():
 for mode, sc in syn_scored_by_mode.items():
     print(f"\nĐơn điệu theo mức hỏng — {mode}")
     display(mp.level_monotonicity(sc, METRIC_COLS))
-    mp.plot_levels(sc, METRIC_COLS, f"PhoMT vi→en ({mode}-shot): điểm metric theo mức làm hỏng"); plt.show()
+    mp.plot_levels(sc, METRIC_COLS, f"{DATASET} vi→en ({mode}-shot): điểm metric theo mức làm hỏng"); plt.show()
 '''),
 code(r'''
 table = r_hum.loc[METRIC_COLS].copy()
@@ -621,7 +666,7 @@ code(r'''
 fig, axes = plt.subplots(1, len(CORRUPT_MODES), figsize=(7.5 * len(CORRUPT_MODES), 6), squeeze=False)
 for ax, mode in zip(axes[0], CORRUPT_MODES):
     c = ci_table.loc[mode]
-    mp.plot_mc(table, f"PhoMT vi→en, {mode}-shot — MC = {mc_by_mode[mode]['MC_spearman']:.3f} "
+    mp.plot_mc(table, f"{DATASET} vi→en, {mode}-shot — MC = {mc_by_mode[mode]['MC_spearman']:.3f} "
                       f"[{c.CI95_low:.2f}, {c.CI95_high:.2f}]", y=f"r_syn_{mode}", ax=ax)
 plt.tight_layout()
 SUF = ("_dryrun" if DRY_RUN else "") + ("_demo" if SIMULATED_HUMAN else "")
@@ -672,7 +717,7 @@ else:
 
     summary = {"GĐ1 WMT24 " + P1_LANG + " (zero)": [p1_mc["MC_spearman"], p1_mc["CI95_low"], p1_mc["CI95_high"], p1_mc["MC_kendall"]]}
     for m in CORRUPT_MODES:
-        summary[f"GĐ2 PhoMT vi-en ({m})"] = [mc_by_mode[m]["MC_spearman"], ci_table.loc[m, "CI95_low"],
+        summary[f"GĐ2 {DATASET} vi-en ({m})"] = [mc_by_mode[m]["MC_spearman"], ci_table.loc[m, "CI95_low"],
                                               ci_table.loc[m, "CI95_high"], mc_by_mode[m]["MC_kendall"]]
     display(pd.DataFrame(summary, index=["MC Spearman", "CI95 low", "CI95 high", "MC Kendall"]))
 

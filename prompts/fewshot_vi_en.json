@@ -5,6 +5,7 @@
     "Không cần đủ 6 mức: chỉ ghi những mức muốn minh hoạ. Mức hợp lệ: 0..5.",
     "Mức 0 = viết lại không lỗi; 1 = đúng 1 lỗi rất nhỏ; 2 = 2-3 lỗi nhỏ; 3 = 1 lỗi nghĩa lớn; 4 = nhiều lỗi lớn; 5 = sai gần hết.",
     "Các câu dưới đây là câu tự đặt, KHÔNG lấy từ PhoMT/Kaggle/WMT, để không trùng tập đánh giá.",
+    "Các mục còn chữ TODO là chỗ trống để tự viết thêm: chúng được BỎ QUA (kèm cảnh báo) cho tới khi điền xong.",
     "Sửa ví dụ -> cache tự sinh lại kết quả few-shot."
   ],
   "examples": [
@@ -102,6 +103,24 @@
         "0": "I have never visited Da Lat, but people say the weather there is very cool.",
         "2": "I never been to Da Lat, but I heard it very cool there.",
         "5": "I live in Hanoi and the weather there is always hot."
+      }
+    },
+    {
+      "src": "TODO: câu nguồn tiếng Việt",
+      "ref": "TODO: correct English translation",
+      "levels": {
+        "0": "TODO: fluent rewrite with no errors",
+        "3": "TODO: one major meaning error",
+        "5": "TODO: mostly wrong translation"
+      }
+    },
+    {
+      "src": "TODO: câu nguồn tiếng Việt thứ hai",
+      "ref": "TODO: correct English translation",
+      "levels": {
+        "1": "TODO: one very minor error",
+        "2": "TODO: two or three minor errors",
+        "4": "TODO: several major errors"
       }
     }
   ]

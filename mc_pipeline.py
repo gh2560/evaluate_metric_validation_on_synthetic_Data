@@ -57,6 +57,80 @@ def hf_dataset_file(repo_id: str, filename: str, cache_dir: str | Path = "cache/
     return dest
 
 
+# -----------------------------------------------------------------------------
+# Nguồn dữ liệu song ngữ Việt–Anh cho Giai đoạn 2. Mỗi hàm trả về DataFrame (src = tiếng Việt, ref = tiếng Anh).
+# -----------------------------------------------------------------------------
+KAGGLE_ENVI = "hungnm/englishvietnamese-translation"
+
+
+def load_phomt_test() -> pd.DataFrame:
+    """PhoMT, tập test (ura-hcmut/PhoMT). Câu dài, đa dạng chủ đề, có viết hoa/dấu câu đầy đủ."""
+    d = pd.read_csv(hf_dataset_file("ura-hcmut/PhoMT", "PhoMT_test.csv")).dropna()
+    return d.rename(columns={"vi": "src", "en": "ref"})[["src", "ref"]]
+
+
+def load_kaggle_envi(cache_dir: str | Path = "cache/kaggle", local_dir: str | Path | None = None) -> pd.DataFrame:
+    """Dataset Kaggle 'hungnm/englishvietnamese-translation' (~254k cặp, 2 file text en_sents / vi_sents,
+    mỗi dòng 1 câu, căn theo dòng). Câu ngắn kiểu hội thoại; phía tiếng Việt phần lớn viết thường.
+
+    Tải tự động qua API công khai của Kaggle (không cần tài khoản). Nếu tải lỗi: tải tay file zip tại
+    https://www.kaggle.com/datasets/hungnm/englishvietnamese-translation, giải nén, rồi truyền local_dir
+    (thư mục chứa en_sents và vi_sents)."""
+    import zipfile
+    import urllib.request
+    if local_dir is None:
+        local_dir = Path(cache_dir) / KAGGLE_ENVI.replace("/", "__")
+        if not (Path(local_dir) / "en_sents").exists():
+            Path(local_dir).mkdir(parents=True, exist_ok=True)
+            zpath = Path(local_dir) / "archive.zip"
+            url = f"https://www.kaggle.com/api/v1/datasets/download/{KAGGLE_ENVI}"
+            try:
+                urllib.request.urlretrieve(url, zpath)
+            except Exception as e:
+                raise RuntimeError(f"Không tải được dataset Kaggle ({type(e).__name__}: {e}). Tải tay tại "
+                                   f"https://www.kaggle.com/datasets/{KAGGLE_ENVI}, giải nén rồi đặt "
+                                   f"KAGGLE_ENVI_DIR trong notebook = thư mục chứa en_sents, vi_sents.") from e
+            with zipfile.ZipFile(zpath) as z:
+                for name in ("en_sents", "vi_sents"):   # chỉ giải nén đúng 2 file cần dùng
+                    member = next(m for m in z.namelist() if Path(m).name == name)
+                    (Path(local_dir) / name).write_bytes(z.read(member))
+            zpath.unlink()
+    local_dir = Path(local_dir)
+    en = (local_dir / "en_sents").read_text(encoding="utf-8").split("\n")
+    vi = (local_dir / "vi_sents").read_text(encoding="utf-8").split("\n")
+    if len(en) != len(vi):
+        raise ValueError(f"en_sents ({len(en)} dòng) và vi_sents ({len(vi)} dòng) không khớp số dòng")
+    d = pd.DataFrame({"src": vi, "ref": en})
+    d = d[d.src.str.strip().astype(bool) & d.ref.str.strip().astype(bool)]
+    return d.drop_duplicates().reset_index(drop=True)
+
+
+DATASET_LOADERS = {"phomt": load_phomt_test, "kaggle_envi": load_kaggle_envi}
+
+
+def sample_parallel(dataset: str, n: int, min_words: int, max_words: int, seed: int = 42,
+                    **loader_kw) -> pd.DataFrame:
+    """Lấy n cặp câu (src tiếng Việt, ref tiếng Anh) từ 1 dataset, hoặc 'mix' = chia đều các dataset.
+    Lọc độ dài câu nguồn [min_words, max_words] (đếm theo khoảng trắng), bỏ câu nguồn trùng.
+    Trả về cột: item_id, src, ref, dataset."""
+    names = list(DATASET_LOADERS) if dataset == "mix" else [dataset]
+    if any(nm not in DATASET_LOADERS for nm in names):
+        raise ValueError(f"dataset phải là một trong {list(DATASET_LOADERS) + ['mix']}")
+    quotas = [n // len(names) + (1 if i < n % len(names) else 0) for i in range(len(names))]
+    parts = []
+    for nm, q in zip(names, quotas):
+        kw = loader_kw if nm == "kaggle_envi" else {}
+        d = DATASET_LOADERS[nm](**kw)
+        nw = d.src.str.split().str.len()
+        d = d[(nw >= min_words) & (nw <= max_words)].drop_duplicates("src")
+        if len(d) < q:
+            raise ValueError(f"{nm}: chỉ còn {len(d)} câu sau khi lọc độ dài, cần {q}")
+        parts.append(d.sample(q, random_state=seed).assign(dataset=nm))
+    out = pd.concat(parts).sample(frac=1, random_state=seed).reset_index(drop=True)
+    out.insert(0, "item_id", range(len(out)))
+    return out[["item_id", "src", "ref", "dataset"]]
+
+
 def seed_everything(seed: int = 42) -> None:
     random.seed(seed)
     np.random.seed(seed)
@@ -430,19 +504,26 @@ class LLMClient:
                 key_env = key_env or "LLM_API_KEY"
             self._client = OpenAI(base_url=base_url, api_key=os.getenv(key_env) or "EMPTY")
 
-    def chat(self, system: str, user: str) -> str:
+    # Provider hỗ trợ "JSON mode" (ép model chỉ sinh JSON hợp lệ, tự escape dấu " trong chuỗi)
+    JSON_MODE_PROVIDERS = ("ollama", "openai")
+
+    def chat(self, system: str, user: str, json_mode: bool = False,
+             temperature: Optional[float] = None) -> str:
+        temp = self.cfg.temperature if temperature is None else temperature
         last_err = None
+        extra = ({"response_format": {"type": "json_object"}}
+                 if json_mode and self.cfg.provider in self.JSON_MODE_PROVIDERS else {})
         for attempt in range(self.cfg.max_retries):
             try:
                 if self.cfg.provider == "anthropic":
                     r = self._client.messages.create(
                         model=self.cfg.model, system=system, max_tokens=self.cfg.max_tokens,
-                        temperature=self.cfg.temperature,
+                        temperature=temp,
                         messages=[{"role": "user", "content": user}])
                     return "".join(b.text for b in r.content if getattr(b, "type", "") == "text")
                 r = self._client.chat.completions.create(
-                    model=self.cfg.model, temperature=self.cfg.temperature, max_tokens=self.cfg.max_tokens,
-                    messages=[{"role": "system", "content": system}, {"role": "user", "content": user}])
+                    model=self.cfg.model, temperature=temp, max_tokens=self.cfg.max_tokens,
+                    messages=[{"role": "system", "content": system}, {"role": "user", "content": user}], **extra)
                 return r.choices[0].message.content or ""
             except Exception as e:
                 last_err = e
@@ -513,21 +594,28 @@ def load_fewshot_examples(path: str | Path) -> List[dict]:
         raise FileNotFoundError(f"Không thấy file ví dụ few-shot: {path}")
     obj = json.loads(path.read_text(encoding="utf-8"))
     raw = obj["examples"] if isinstance(obj, dict) else obj
-    out = []
+    out, skipped = [], []
     for i, ex in enumerate(raw):
         src, ref = str(ex.get("src", "")).strip(), str(ex.get("ref", "")).strip()
         levels = {int(k): str(v).strip() for k, v in (ex.get("levels") or {}).items() if str(v).strip()}
-        texts = [src, ref, *levels.values()]
-        if any("TODO" in t for t in texts):
-            raise ValueError(f"{path}: ví dụ #{i + 1} vẫn còn chữ 'TODO' — hãy điền nội dung thật hoặc xoá ví dụ đó.")
-        if not src or not ref or not levels:
+        # Chỗ trống 'TODO' = chưa viết xong -> bỏ qua (không dừng), để các ví dụ đã viết vẫn dùng được
+        if "TODO" in src or "TODO" in ref:
+            skipped.append(i + 1)
+            continue
+        levels = {k: v for k, v in levels.items() if "TODO" not in v}
+        if not levels:
+            skipped.append(i + 1)
+            continue
+        if not src or not ref:
             raise ValueError(f"{path}: ví dụ #{i + 1} cần đủ 'src', 'ref' và ít nhất 1 mức trong 'levels'.")
         bad = [k for k in levels if k not in range(N_LEVELS)]
         if bad:
             raise ValueError(f"{path}: ví dụ #{i + 1} có mức không hợp lệ {bad} (chỉ 0–{N_LEVELS - 1}).")
         out.append({"src": src, "ref": ref, "levels": dict(sorted(levels.items()))})
+    if skipped:
+        print(f"ℹ Bỏ qua {len(skipped)} ví dụ còn 'TODO' (chưa viết xong): #{skipped}")
     if not out:
-        raise ValueError(f"{path}: chưa có ví dụ nào.")
+        raise ValueError(f"{path}: chưa có ví dụ nào viết xong (mọi ví dụ đều còn 'TODO' hoặc trống).")
     covered = sorted({k for ex in out for k in ex["levels"]})
     print(f"✓ {len(out)} ví dụ few-shot | các mức có ví dụ: {covered}")
     return out
@@ -567,16 +655,38 @@ def _corrupt_user_prompt(src: str, ref: str, src_lang: str, tgt_lang: str,
 
 
 def _parse_levels(text: str) -> Optional[Dict[int, str]]:
+    """Đọc {"0": ..., "5": ...} từ câu trả lời của LLM.
+    Bước 1: json.loads bình thường. Bước 2 (dự phòng): model nhỏ hay chép nguyên dấu " của câu đích vào
+    chuỗi mà không escape (vd câu trích dẫn '"It was ...," recalled Jobs.') -> JSON hỏng. Khi đó đọc theo
+    từng dòng `"k": "...."`, lấy từ dấu " mở đầu tới dấu " CUỐI CÙNG trên dòng."""
     m = re.search(r"\{.*\}", text, flags=re.S)
     if not m:
         return None
+    out = None
     try:
         obj = json.loads(m.group(0))
-        out = {int(k): str(v).strip() for k, v in obj.items()}
-        if all(k in out and out[k] for k in range(N_LEVELS)):
-            return out
+        if isinstance(obj, dict):
+            out = {int(k): str(v).strip() for k, v in obj.items() if str(k).strip().isdigit()}
     except Exception:
-        return None
+        out = {}
+        for line in m.group(0).splitlines():
+            g = re.match(r'\s*"(\d)"\s*:\s*"(.*)"\s*,?\s*$', line)
+            if g:
+                out[int(g.group(1))] = g.group(2).replace('\\"', '"').strip()
+    if out and all(k in out and out[k] for k in range(N_LEVELS)):
+        return out
+    return None
+
+
+def _degenerate_levels(levels: Dict[int, str], ref: str) -> Optional[str]:
+    """Phát hiện kết quả 'làm hỏng' vô dụng (model nhỏ đôi khi chỉ chép lại câu đích).
+    Trả về lý do nếu hỏng, None nếu dùng được."""
+    norm = lambda t: re.sub(r"[\W_]+", " ", t.lower()).strip()
+    vs = [norm(levels[k]) for k in range(N_LEVELS)]
+    if len(set(vs)) < 4:
+        return f"chỉ có {len(set(vs))}/6 phiên bản khác nhau"
+    if vs[N_LEVELS - 1] == norm(ref):
+        return "mức 5 giống hệt câu đích"
     return None
 
 
@@ -607,14 +717,25 @@ class LLMCorruptor:
                                   self.src_lang, self.tgt_lang, self.mode, self._shots_sig, src, ref)
         hit = self.cache.get(key)
         if hit:
-            return {int(k): v for k, v in hit.items()}
+            hit = {int(k): v for k, v in hit.items()}
+            if not _degenerate_levels(hit, ref):   # kết quả cũ bị hỏng (chép lại câu đích) -> sinh lại
+                return hit
         user = _corrupt_user_prompt(src, ref, self.src_lang, self.tgt_lang, self.examples)
-        for _ in range(3):
-            parsed = _parse_levels(self.client.chat(CORRUPT_SYSTEM, user))
-            if parsed:
-                self.cache.put(key, {str(k): v for k, v in parsed.items()})
-                return parsed
-        raise ValueError("LLM không trả về JSON hợp lệ cho câu: " + ref[:80])
+        why = "không trả về JSON hợp lệ"
+        # Thử lại với nhiệt độ tăng dần: cùng nhiệt độ thấp thì model hay lặp lại đúng câu trả lời lỗi cũ
+        base_t = self.client.cfg.temperature
+        for temp in (base_t, max(base_t, 0.7), max(base_t, 1.0)):
+            parsed = _parse_levels(self.client.chat(CORRUPT_SYSTEM, user, json_mode=True, temperature=temp))
+            if not parsed:
+                why = "không trả về JSON hợp lệ"
+                continue
+            bad = _degenerate_levels(parsed, ref)
+            if bad:
+                why = "làm hỏng không đạt (" + bad + ")"
+                continue
+            self.cache.put(key, {str(k): v for k, v in parsed.items()})
+            return parsed
+        raise ValueError(f"LLM {why} cho câu: " + ref[:80])
 
     def corrupt(self, srcs: Sequence[str], refs: Sequence[str]) -> pd.DataFrame:
         if self.examples:
