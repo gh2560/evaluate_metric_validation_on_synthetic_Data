@@ -1,29 +1,107 @@
 {
   "_huong_dan": [
-    "File ví dụ few-shot cho việc làm hỏng câu ở Giai đoạn 2 (vi -> en). Bạn tự viết tay.",
+    "File ví dụ few-shot cho việc làm hỏng câu ở Giai đoạn 2 (vi -> en).",
     "Mỗi ví dụ gồm: src = câu nguồn tiếng Việt, ref = bản dịch tiếng Anh ĐÚNG, levels = câu hỏng mẫu theo mức.",
-    "Không cần đủ 6 mức: chỉ ghi những mức bạn muốn minh hoạ (vd 0, 3, 5). Mức hợp lệ: 0..5.",
-    "Mức 0 = viết lại không lỗi; 1 = 1 lỗi rất nhỏ; 2 = 2-3 lỗi nhỏ; 3 = 1 lỗi nghĩa lớn; 4 = nhiều lỗi lớn; 5 = sai gần hết.",
-    "KHÔNG dùng câu nằm trong tập đánh giá (data/phase2_items.csv) làm ví dụ — chọn câu khác của PhoMT hoặc tự đặt.",
-    "Xoá mọi chữ TODO trước khi chạy; notebook sẽ báo lỗi nếu còn TODO. Sửa ví dụ -> cache tự sinh lại kết quả few-shot."
+    "Không cần đủ 6 mức: chỉ ghi những mức muốn minh hoạ. Mức hợp lệ: 0..5.",
+    "Mức 0 = viết lại không lỗi; 1 = đúng 1 lỗi rất nhỏ; 2 = 2-3 lỗi nhỏ; 3 = 1 lỗi nghĩa lớn; 4 = nhiều lỗi lớn; 5 = sai gần hết.",
+    "Các câu dưới đây là câu tự đặt, KHÔNG lấy từ PhoMT/Kaggle/WMT, để không trùng tập đánh giá.",
+    "Sửa ví dụ -> cache tự sinh lại kết quả few-shot."
   ],
   "examples": [
     {
-      "src": "TODO: câu nguồn tiếng Việt",
-      "ref": "TODO: correct English translation",
+      "src": "Tôi đã đợi xe buýt gần nửa tiếng dưới trời mưa.",
+      "ref": "I waited for the bus for almost half an hour in the rain.",
       "levels": {
-        "0": "TODO: fluent rewrite with no errors",
-        "3": "TODO: one major meaning error",
-        "5": "TODO: mostly wrong translation"
+        "0": "I spent nearly half an hour in the rain waiting for the bus.",
+        "1": "I waited for the bus for almost half an hour in rain.",
+        "3": "I waited for the bus for almost two hours in the rain.",
+        "5": "The bus driver waited for me all morning in the sun."
       }
     },
     {
-      "src": "TODO: câu nguồn tiếng Việt thứ hai",
-      "ref": "TODO: correct English translation",
+      "src": "Chính phủ dự kiến tăng lương tối thiểu thêm 6% từ tháng Bảy năm sau.",
+      "ref": "The government plans to raise the minimum wage by 6% from July next year.",
       "levels": {
-        "1": "TODO: one very minor error",
-        "2": "TODO: two or three minor errors",
-        "4": "TODO: several major errors"
+        "0": "The government intends to increase the minimum wage by 6% starting next July.",
+        "2": "The government plan to rise the minimum wage by 6% from July next year.",
+        "3": "The government plans to raise the minimum wage by 16% from July next year.",
+        "4": "The company has decided to cut the maximum salary by 6% this July."
+      }
+    },
+    {
+      "src": "Cô ấy không thích cà phê nhưng vẫn uống mỗi sáng để tỉnh táo.",
+      "ref": "She doesn't like coffee, but she still drinks it every morning to stay awake.",
+      "levels": {
+        "1": "She doesn't like coffee, but she still drink it every morning to stay awake.",
+        "3": "She likes coffee, so she drinks it every morning to stay awake.",
+        "5": "He sells tea every evening to fall asleep."
+      }
+    },
+    {
+      "src": "Bác sĩ khuyên bệnh nhân nên nghỉ ngơi ít nhất hai tuần sau ca phẫu thuật.",
+      "ref": "The doctor advised the patient to rest for at least two weeks after the surgery.",
+      "levels": {
+        "0": "After the operation, the doctor told the patient to rest for at least two weeks.",
+        "2": "The doctor advised the patient to relax at least two week after the surgery.",
+        "4": "The patient advised the doctor to work for two days before the surgery."
+      }
+    },
+    {
+      "src": "Đừng quên tắt đèn trước khi ra khỏi phòng.",
+      "ref": "Don't forget to turn off the lights before you leave the room.",
+      "levels": {
+        "0": "Remember to switch off the lights before leaving the room.",
+        "1": "Don't forget to turn of the lights before you leave the room.",
+        "3": "Don't forget to turn on the lights before you leave the room.",
+        "5": "Forget the room and leave the lights to us."
+      }
+    },
+    {
+      "src": "Trận lũ đã khiến hơn 3.000 hộ dân ở miền Trung phải sơ tán.",
+      "ref": "The flood forced more than 3,000 households in central Vietnam to evacuate.",
+      "levels": {
+        "0": "More than 3,000 households in central Vietnam had to evacuate because of the flood.",
+        "2": "The flood forced more then 3,000 household in central Vietnam to evacuated.",
+        "4": "The drought forced about 300 families in northern Vietnam to move.",
+        "5": "Thousands of tourists visited the north to watch the festival."
+      }
+    },
+    {
+      "src": "Anh ấy hứa sẽ gọi lại cho tôi vào tối nay.",
+      "ref": "He promised to call me back tonight.",
+      "levels": {
+        "0": "He promised he would call me back this evening.",
+        "1": "He promised to call me back to night.",
+        "3": "He promised to call me back tomorrow night.",
+        "4": "I promised to visit him last night."
+      }
+    },
+    {
+      "src": "Nghiên cứu cho thấy ngủ đủ giấc giúp cải thiện trí nhớ ở người cao tuổi.",
+      "ref": "Research shows that getting enough sleep helps improve memory in older adults.",
+      "levels": {
+        "0": "Studies show that sufficient sleep helps older people improve their memory.",
+        "2": "Research show that getting enough sleep help to improve the memory in older adults.",
+        "3": "Research shows that getting enough sleep helps improve memory in children.",
+        "5": "Doctors say older adults should exercise more to lose weight."
+      }
+    },
+    {
+      "src": "Cửa hàng này đóng cửa vào Chủ nhật và mở lại vào sáng thứ Hai.",
+      "ref": "This shop is closed on Sundays and reopens on Monday morning.",
+      "levels": {
+        "1": "This shop is closed on Sundays and reopen on Monday morning.",
+        "3": "This shop is closed on Sundays and reopens on Monday evening.",
+        "4": "This shop is open on Sundays and closes on Monday morning."
+      }
+    },
+    {
+      "src": "Tôi chưa từng đến Đà Lạt, nhưng nghe nói ở đó rất mát mẻ.",
+      "ref": "I've never been to Da Lat, but I've heard it's very cool there.",
+      "levels": {
+        "0": "I have never visited Da Lat, but people say the weather there is very cool.",
+        "2": "I never been to Da Lat, but I heard it very cool there.",
+        "5": "I live in Hanoi and the weather there is always hot."
       }
     }
   ]
