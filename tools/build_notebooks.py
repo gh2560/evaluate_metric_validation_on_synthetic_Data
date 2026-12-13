@@ -29,26 +29,27 @@ def save(cells, name):
 # SHARED CELLS
 # =============================================================================
 SETUP_INSTALL = code(r'''
-# Cài thư viện (chạy 1 lần). RTX 50xx cần torch bản CUDA 12.8:
-# !pip install torch --index-url https://download.pytorch.org/whl/cu128
+# Cài thư viện (chạy 1 lần; bỏ qua những gì môi trường đã có sẵn).
+# torch: cài bản phù hợp với máy theo https://pytorch.org/get-started/locally/
 # !pip install -r requirements.txt
 ''')
 
 LLM_SETUP = code(r'''
 # ---- Cấu hình LLM (dùng để làm hỏng câu, và để dịch ở GĐ2) ----
-# API key KHÔNG ghi vào notebook. Đặt trong file .env (đã nằm trong .gitignore) hoặc biến môi trường:
-#   OPENAI_API_KEY=...   /  ANTHROPIC_API_KEY=...  /  GEMINI_API_KEY=...
+# MẶC ĐỊNH: Ollama chạy local (miễn phí, không cần API key). Chuẩn bị 1 lần trong terminal:
+#   ollama pull qwen2.5:7b
+# Muốn đổi model / dùng API trả phí: đặt LLM_PROVIDER, LLM_MODEL (+ API key) trong file .env — xem README mục 3.
 try:
     from dotenv import load_dotenv; load_dotenv()
 except ImportError:
     pass
 
 LLM_CFG = mp.LLMConfig(
-    provider=os.getenv("LLM_PROVIDER", "openai"),   # 'openai' | 'anthropic' | 'gemini' | 'openai_compat'
-    model=os.getenv("LLM_MODEL", "gpt-4o-mini"),    # vd: 'claude-haiku-5-5', 'gemini-2.5-flash', 'qwen2.5:14b' (Ollama)
-    base_url=os.getenv("LLM_BASE_URL"),             # vd Ollama: 'http://localhost:11434/v1'
+    provider=os.getenv("LLM_PROVIDER", "ollama"),   # 'ollama' | 'openai' | 'anthropic' | 'gemini' | 'openai_compat'
+    model=os.getenv("LLM_MODEL", "qwen2.5:7b"),     # tên model trong `ollama list`
+    base_url=os.getenv("LLM_BASE_URL"),             # để trống = http://localhost:11434/v1
     temperature=0.3,
-    max_workers=8,
+    max_workers=2 if os.getenv("LLM_PROVIDER", "ollama") == "ollama" else 8,   # model local: ít luồng song song
 )
 print(LLM_CFG)
 ''')
@@ -109,7 +110,7 @@ DRY_RUN     = False            # True = làm hỏng bằng luật, không gọi 
 METRICS = ["bleu", "chrf", "ter", "rouge", "meteor", "bertscore", "comet", "bleurt"]
 METRIC_KW = dict(
     tgt_lang=TGT_LANG,
-    bertscore_model="xlm-roberta-large",        # đa ngôn ngữ; GPU 8GB OK. Muốn nhẹ hơn: 'bert-base-multilingual-cased'
+    bertscore_model="xlm-roberta-large",        # đa ngôn ngữ. Muốn nhẹ hơn: 'bert-base-multilingual-cased'
     comet_model="Unbabel/wmt22-comet-da",
     bleurt_model="lucadiliello/BLEURT-20-D12",  # bản BLEURT-20 nhỏ; bản đầy đủ: 'lucadiliello/BLEURT-20'
     batch_size=16,
@@ -189,6 +190,8 @@ else:
 syn = corruptor.corrupt(sample.src.tolist(), sample.ref.tolist())
 syn.to_csv(DATA_DIR / f"phase1_synthetic_{LANG_PAIR}{'_dryrun' if DRY_RUN else ''}.csv", index=False)
 print(syn.shape, "| số item:", syn.item_id.nunique())
+if LLM_CFG.provider == "ollama" and not DRY_RUN:
+    mp.ollama_unload(LLM_CFG.model)   # trả VRAM cho COMET/BERTScore/BLEURT ở bước sau
 '''),
 code(r'''
 # Xem ví dụ 1 câu qua 6 mức
@@ -235,7 +238,7 @@ print("MC (r_syn grouped theo câu):", json.dumps(mc, indent=1))
 print("MC (r_syn pooled):           ", json.dumps({k: round(v, 4) for k, v in mc_pooled.items()}))
 '''),
 code(r'''
-# Khoảng tin cậy bootstrap 95% (resample câu; ~1-2 phút vì chỉ tính lại tương quan, không tính lại metric)
+# Khoảng tin cậy bootstrap 95% (resample câu; chỉ tính lại tương quan, không tính lại metric)
 ci = mp.bootstrap_mc(M_real[METRIC_COLS], sample.human.values, syn_scored, METRIC_COLS, n_boot=1000, seed=SEED)
 print(ci)
 '''),
@@ -389,6 +392,8 @@ for name, spec in SYSTEMS.items():
     except Exception as e:
         print(f"  ✗ {name} lỗi, bỏ qua: {type(e).__name__}: {e}")
 
+if LLM_CFG.provider == "ollama" and "llm" in SYSTEMS and not DRY_RUN:
+    mp.ollama_unload(LLM_CFG.model)
 AVAILABLE_SYSTEMS = [s for s in SYSTEMS if s in trans.columns and trans[s].notna().all()]
 print("Hệ thống dùng được:", AVAILABLE_SYSTEMS)
 trans.head()
@@ -552,6 +557,8 @@ for mode in CORRUPT_MODES:
     syn["mode"] = mode
     syn.to_csv(DATA_DIR / f"phase2_synthetic_{mode}{'_dryrun' if DRY_RUN else ''}.csv", index=False)
     syn_by_mode[mode] = syn
+if LLM_CFG.provider == "ollama" and not DRY_RUN:
+    mp.ollama_unload(LLM_CFG.model)   # trả VRAM cho COMET/BERTScore/BLEURT ở bước sau
 
 # So sánh 1 câu qua 6 mức giữa các chế độ
 i0 = 0

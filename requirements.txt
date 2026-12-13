@@ -14,8 +14,7 @@ rouge-score
 nltk
 
 # Embedding / model-based metrics
-# RTX 50xx (Blackwell) cần torch >= 2.7 bản CUDA 12.8:
-#   pip install torch --index-url https://download.pytorch.org/whl/cu128
+# torch: nên cài bản phù hợp với máy theo https://pytorch.org/get-started/locally/
 torch
 transformers
 sentencepiece
@@ -23,7 +22,7 @@ bert-score
 unbabel-comet>=2.2
 bleurt-pytorch @ git+https://github.com/lucadiliello/bleurt-pytorch.git
 
-# LLM clients (chọn 1 cái bạn dùng)
+# LLM client: Ollama (mặc định) dùng endpoint tương thích OpenAI -> cần gói `openai`
 openai>=1.40
-anthropic
 python-dotenv
+# anthropic          # chỉ cần nếu dùng LLM_PROVIDER=anthropic

@@ -356,19 +356,53 @@ def level_monotonicity(syn_df: pd.DataFrame, metric_cols: Sequence[str], level_c
 @dataclass
 class LLMConfig:
     """provider:
+        'ollama'    – (MẶC ĐỊNH) model chạy local bằng Ollama, miễn phí, không cần API key.
+                      Cần: cài Ollama, `ollama pull <model>`, Ollama đang chạy ở http://localhost:11434
         'openai'    – OpenAI API (OPENAI_API_KEY)
         'anthropic' – Claude API (ANTHROPIC_API_KEY)
         'gemini'    – Google Gemini qua endpoint tương thích OpenAI (GEMINI_API_KEY)
         'openai_compat' – bất kỳ server tương thích OpenAI (vLLM, Ollama, Groq, ...) qua base_url
     Không bao giờ ghi API key vào notebook: đặt qua biến môi trường hoặc file .env."""
-    provider: str = os.getenv("LLM_PROVIDER", "openai")
-    model: str = os.getenv("LLM_MODEL", "gpt-4o-mini")
+    provider: str = os.getenv("LLM_PROVIDER", "ollama")
+    model: str = os.getenv("LLM_MODEL", "qwen2.5:7b")
     base_url: Optional[str] = os.getenv("LLM_BASE_URL")
     api_key_env: Optional[str] = None
     temperature: float = 0.3
     max_tokens: int = 2048
     max_workers: int = 8
     max_retries: int = 5
+
+
+OLLAMA_URL = os.getenv("OLLAMA_HOST_URL", "http://localhost:11434")
+
+
+def check_ollama(model: str, url: str = OLLAMA_URL) -> None:
+    """Báo lỗi dễ hiểu nếu Ollama chưa chạy hoặc model chưa được pull."""
+    import urllib.request
+    try:
+        with urllib.request.urlopen(url.rstrip("/") + "/api/tags", timeout=5) as r:
+            names = [m["name"] for m in json.load(r).get("models", [])]
+    except Exception as e:
+        raise RuntimeError(f"Không kết nối được Ollama tại {url} ({type(e).__name__}). "
+                           "Hãy cài Ollama (https://ollama.com) và chạy `ollama serve`.") from e
+    want = model if ":" in model else model + ":latest"
+    if want not in names:
+        raise RuntimeError(f"Ollama chưa có model '{model}'. Chạy: ollama pull {model}\n"
+                           f"Các model đang có: {names or '(trống)'}")
+
+
+def ollama_unload(model: str, url: str = OLLAMA_URL) -> None:
+    """Giải phóng VRAM: yêu cầu Ollama bỏ model khỏi GPU ngay (thay vì giữ 5 phút).
+    Gọi sau khi LLM xong việc, trước khi tính COMET/BERTScore/BLEURT để tránh hết bộ nhớ GPU."""
+    import urllib.request
+    try:
+        req = urllib.request.Request(url.rstrip("/") + "/api/generate", method="POST",
+                                     data=json.dumps({"model": model, "keep_alive": 0}).encode(),
+                                     headers={"Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=30).read()
+        print(f"✓ Đã giải phóng '{model}' khỏi GPU")
+    except Exception as e:
+        print(f"(không giải phóng được model Ollama: {type(e).__name__})")
 
 
 class LLMClient:
@@ -379,14 +413,20 @@ class LLMClient:
             import anthropic
             self._client = anthropic.Anthropic(api_key=os.getenv(cfg.api_key_env or "ANTHROPIC_API_KEY"))
         else:
-            from openai import OpenAI
+            if p == "ollama":   # kiểm tra trước để báo lỗi dễ hiểu
+                u = cfg.base_url or OLLAMA_URL
+                check_ollama(cfg.model, u[:-3] if u.rstrip("/").endswith("/v1") else u)
+            from openai import OpenAI   # Ollama dùng endpoint tương thích OpenAI -> vẫn cần gói `openai`
             base_url, key_env = cfg.base_url, cfg.api_key_env
             if p == "gemini":
                 base_url = base_url or "https://generativelanguage.googleapis.com/v1beta/openai/"
                 key_env = key_env or "GEMINI_API_KEY"
             elif p == "openai":
                 key_env = key_env or "OPENAI_API_KEY"
-            else:  # openai_compat (ollama/vllm/groq...)
+            elif p == "ollama":
+                base_url = base_url or OLLAMA_URL + "/v1"
+                key_env = key_env or "LLM_API_KEY"
+            else:  # openai_compat (vllm/groq/...)
                 key_env = key_env or "LLM_API_KEY"
             self._client = OpenAI(base_url=base_url, api_key=os.getenv(key_env) or "EMPTY")
 
