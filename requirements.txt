@@ -16,10 +16,13 @@ nltk
 # Embedding / model-based metrics
 # torch: nên cài bản phù hợp với máy theo https://pytorch.org/get-started/locally/
 torch
-transformers
+transformers>=4.40,<5      # transformers 5.x chưa chắc tương thích với COMET/BLEURT
+tokenizers<=0.23.0        # transformers 4.57 báo lỗi với tokenizers 0.23.3
 sentencepiece
+sacremoses                # opus-mt (Marian) khuyến nghị
 bert-score
 unbabel-comet>=2.2
+setuptools<81             # COMET dùng torchmetrics 0.10 cần pkg_resources (đã bị bỏ từ setuptools 81)
 bleurt-pytorch @ git+https://github.com/lucadiliello/bleurt-pytorch.git
 
 # LLM client: Ollama (mặc định) dùng endpoint tương thích OpenAI -> cần gói `openai`
