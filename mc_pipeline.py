@@ -25,7 +25,7 @@ import warnings
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, Optional, Sequence
+from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence
 
 import numpy as np
 import pandas as pd
@@ -187,13 +187,14 @@ def metric_ter(hyps, refs, **_):
 
 def metric_rouge(hyps, refs, **_):
     from rouge_score import rouge_scorer
-    sc = rouge_scorer.RougeScorer(["rouge1", "rouge2", "rougeL"], tokenizer=_UnicodeTokenizer())
-    out = {"ROUGE-1": [], "ROUGE-2": [], "ROUGE-L": []}
+    # ROUGE-4 theo bài báo gốc (Eigler et al., 2026, Phụ lục A: ROUGE-1, -2, -4, -L)
+    keys = {"ROUGE-1": "rouge1", "ROUGE-2": "rouge2", "ROUGE-4": "rouge4", "ROUGE-L": "rougeL"}
+    sc = rouge_scorer.RougeScorer(list(keys.values()), tokenizer=_UnicodeTokenizer())
+    out = {k: [] for k in keys}
     for h, r in zip(hyps, refs):
         s = sc.score(r, h)
-        out["ROUGE-1"].append(s["rouge1"].fmeasure)
-        out["ROUGE-2"].append(s["rouge2"].fmeasure)
-        out["ROUGE-L"].append(s["rougeL"].fmeasure)
+        for k, v in keys.items():
+            out[k].append(s[v].fmeasure)
     return out
 
 
@@ -269,7 +270,7 @@ METRIC_FUNCS: Dict[str, Callable] = {
 # Nhóm metric (để tô màu khi vẽ)
 METRIC_FAMILY = {
     "BLEU": "lexical", "chrF": "lexical", "chrF++": "lexical", "-TER": "lexical",
-    "ROUGE-1": "lexical", "ROUGE-2": "lexical", "ROUGE-L": "lexical", "METEOR": "lexical",
+    "ROUGE-1": "lexical", "ROUGE-2": "lexical", "ROUGE-4": "lexical", "ROUGE-L": "lexical", "METEOR": "lexical",
     "BERTScore-P": "embedding", "BERTScore-R": "embedding", "BERTScore-F1": "embedding",
     "COMET": "model", "BLEURT": "model",
 }
@@ -539,10 +540,17 @@ class JsonlCache:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.data: Dict[str, dict] = {}
         if self.path.exists():
+            bad = 0
             for line in self.path.read_text(encoding="utf-8").splitlines():
                 if line.strip():
-                    rec = json.loads(line)
+                    try:
+                        rec = json.loads(line)
+                    except json.JSONDecodeError:  # dòng cụt do tắt máy/ngắt đúng lúc đang ghi -> câu đó sinh lại
+                        bad += 1
+                        continue
                     self.data[rec["key"]] = rec["value"]
+            if bad:
+                warnings.warn(f"{self.path.name}: bỏ qua {bad} dòng hỏng (sẽ sinh lại các câu đó).")
 
     @staticmethod
     def make_key(*parts) -> str:
@@ -690,12 +698,63 @@ def _degenerate_levels(levels: Dict[int, str], ref: str) -> Optional[str]:
     return None
 
 
+FEWSHOT_K = 8   # số ví dụ few-shot đưa vào MỖI prompt (chọn từ kho ví dụ)
+
+
+def _same_text(ex: dict, src: str, ref: str) -> bool:
+    return ex["src"].strip() == src.strip() or ex["ref"].strip() == ref.strip()
+
+
+def select_fewshot(pool: Sequence[dict], src: str, ref: str, k: Optional[int] = FEWSHOT_K,
+                   seed: int = 0) -> List[dict]:
+    """Chọn k ví dụ few-shot cho MỘT câu, từ kho `pool`.
+    - Cố định theo (seed, câu): chạy lại ra đúng bộ ví dụ cũ -> cache dùng lại được, kết quả tái lập.
+    - Câu khác nhau dùng bộ ví dụ khác nhau -> cả kho được dùng trên toàn tập, mà prompt vẫn ngắn
+      (mô hình nhỏ như qwen2.5:7b chỉ có ngữ cảnh ~4k token; 77 ví dụ ~11.6k token sẽ bị cắt).
+    - Ưu tiên phủ đủ các mức có trong kho trước, rồi mới lấy thêm cho đủ k.
+    - Không bao giờ chọn ví dụ trùng chính câu đang làm hỏng (tránh rò rỉ).
+    k=None hoặc k >= số ví dụ -> dùng cả kho."""
+    cand = [ex for ex in pool if not _same_text(ex, src, ref)]
+    if k is None or k >= len(cand):
+        return cand
+    h = int(hashlib.sha1(f"{seed}\x1f{src}\x1f{ref}".encode("utf-8")).hexdigest()[:12], 16)
+    order = list(range(len(cand)))
+    random.Random(h).shuffle(order)
+    all_levels = {lv for ex in cand for lv in ex["levels"]}
+    chosen, covered = [], set()
+    for i in order:                      # vòng 1: lấy ví dụ góp thêm mức chưa có
+        if covered >= all_levels or len(chosen) >= k:
+            break
+        if set(cand[i]["levels"]) - covered:
+            chosen.append(i)
+            covered |= set(cand[i]["levels"])
+    for i in order:                      # vòng 2: lấy thêm cho đủ k
+        if len(chosen) >= k:
+            break
+        if i not in chosen:
+            chosen.append(i)
+    return [cand[i] for i in sorted(chosen)]
+
+
+def drop_leaked_fewshot(pool: Sequence[dict], srcs: Sequence[str], refs: Sequence[str],
+                        verbose: bool = True) -> List[dict]:
+    """Bỏ khỏi kho các ví dụ có src/ref trùng BẤT KỲ câu nào trong tập đánh giá (rò rỉ few-shot)."""
+    eval_src, eval_ref = {s.strip() for s in srcs}, {r.strip() for r in refs}
+    leak = [ex for ex in pool if ex["src"].strip() in eval_src or ex["ref"].strip() in eval_ref]
+    if leak and verbose:
+        print(f"ℹ Bỏ {len(leak)} ví dụ few-shot trùng câu trong tập đánh giá: "
+              + "; ".join(ex["src"][:40] for ex in leak[:5]))
+    return [ex for ex in pool if ex not in leak]
+
+
 class LLMCorruptor:
     """mode='zero': chỉ dùng định nghĩa 6 mức. mode='few': thêm ví dụ few-shot (fewshot_examples
-    là list từ load_fewshot_examples() hoặc đường dẫn file JSON)."""
+    là list từ load_fewshot_examples() hoặc đường dẫn file JSON). Mỗi câu chỉ nhận `fewshot_k` ví dụ
+    chọn từ kho bằng select_fewshot() (cố định theo seed + câu); fewshot_k=None -> đưa cả kho vào prompt."""
 
     def __init__(self, client: LLMClient, cache_path: str | Path, src_lang: str, tgt_lang: str,
-                 mode: str = "zero", fewshot_examples=None):
+                 mode: str = "zero", fewshot_examples=None, fewshot_k: Optional[int] = FEWSHOT_K,
+                 seed: int = 0):
         if mode not in CORRUPT_MODES:
             raise ValueError(f"mode phải là một trong {CORRUPT_MODES}")
         self.client, self.src_lang, self.tgt_lang, self.mode = client, src_lang, tgt_lang, mode
@@ -707,20 +766,26 @@ class LLMCorruptor:
             self.examples = list(fewshot_examples)
         else:
             self.examples = []
-        # Ví dụ thay đổi -> khoá cache thay đổi -> tự sinh lại, không dùng nhầm kết quả cũ
-        self._shots_sig = hashlib.sha1(json.dumps(self.examples, ensure_ascii=False, sort_keys=True)
-                                       .encode("utf-8")).hexdigest()[:12]
+        self.fewshot_k, self.seed = fewshot_k, seed
         self.cache = JsonlCache(cache_path)
 
+    def shots_for(self, src: str, ref: str) -> List[dict]:
+        """Các ví dụ few-shot thực sự đưa vào prompt của câu này ([] ở chế độ zero)."""
+        return select_fewshot(self.examples, src, ref, self.fewshot_k, self.seed) if self.examples else []
+
     def corrupt_one(self, src: str, ref: str) -> Dict[int, str]:
+        shots = self.shots_for(src, ref)
+        # Khoá cache gồm đúng các ví dụ của câu này: sửa/đổi ví dụ -> tự sinh lại, không dùng nhầm kết quả cũ
+        shots_sig = hashlib.sha1(json.dumps(shots, ensure_ascii=False, sort_keys=True)
+                                 .encode("utf-8")).hexdigest()[:12]
         key = JsonlCache.make_key(CORRUPT_PROMPT_VERSION, self.client.cfg.provider, self.client.cfg.model,
-                                  self.src_lang, self.tgt_lang, self.mode, self._shots_sig, src, ref)
+                                  self.src_lang, self.tgt_lang, self.mode, shots_sig, src, ref)
         hit = self.cache.get(key)
         if hit:
             hit = {int(k): v for k, v in hit.items()}
             if not _degenerate_levels(hit, ref):   # kết quả cũ bị hỏng (chép lại câu đích) -> sinh lại
                 return hit
-        user = _corrupt_user_prompt(src, ref, self.src_lang, self.tgt_lang, self.examples)
+        user = _corrupt_user_prompt(src, ref, self.src_lang, self.tgt_lang, shots)
         why = "không trả về JSON hợp lệ"
         # Thử lại với nhiệt độ tăng dần: cùng nhiệt độ thấp thì model hay lặp lại đúng câu trả lời lỗi cũ
         base_t = self.client.cfg.temperature
@@ -737,14 +802,16 @@ class LLMCorruptor:
             return parsed
         raise ValueError(f"LLM {why} cho câu: " + ref[:80])
 
-    def corrupt(self, srcs: Sequence[str], refs: Sequence[str]) -> pd.DataFrame:
+    def corrupt(self, srcs: Sequence[str], refs: Sequence[str], save_every: Optional[int] = None,
+                on_save: Optional[Callable[[pd.DataFrame], None]] = None) -> pd.DataFrame:
+        """save_every + on_save: cứ xong thêm `save_every` câu thì gọi on_save(bảng các câu đã xong) -> lưu tạm CSV."""
         if self.examples:
-            shot_texts = {ex["ref"].strip() for ex in self.examples} | {ex["src"].strip() for ex in self.examples}
-            leak = [i for i, (s, r) in enumerate(zip(srcs, refs)) if s.strip() in shot_texts or r.strip() in shot_texts]
-            if leak:
-                warnings.warn(f"{len(leak)} câu cần làm hỏng trùng với câu ví dụ few-shot (item {leak[:10]}). "
-                              "Nên dùng câu ví dụ nằm ngoài tập đánh giá.")
-        return _run_corruption(self.corrupt_one, srcs, refs, self.client.cfg.max_workers)
+            # Ví dụ trùng BẤT KỲ câu nào trong tập đánh giá -> bỏ khỏi kho (không chỉ khỏi chính câu đó),
+            # để LLM không bao giờ thấy trước câu hỏng mẫu của câu sẽ được đánh giá.
+            self.examples = drop_leaked_fewshot(self.examples, srcs, refs)
+            k = "cả kho" if self.fewshot_k is None or self.fewshot_k >= len(self.examples) else self.fewshot_k
+            print(f"✓ Few-shot: kho {len(self.examples)} ví dụ, mỗi câu dùng {k} ví dụ (seed={self.seed})")
+        return _run_corruption(self.corrupt_one, srcs, refs, self.client.cfg.max_workers, save_every, on_save)
 
 
 class RuleCorruptor:
@@ -785,15 +852,32 @@ class RuleCorruptor:
             out[lvl] = " ".join(self._ops(toks, max(n_ops[lvl], int(n_ops[lvl] * len(toks) / 20))))
         return out
 
-    def corrupt(self, srcs, refs) -> pd.DataFrame:
-        return _run_corruption(self.corrupt_one, srcs, refs, max_workers=1)
+    def corrupt(self, srcs, refs, save_every: Optional[int] = None, on_save=None) -> pd.DataFrame:
+        return _run_corruption(self.corrupt_one, srcs, refs, 1, save_every, on_save)
 
 
-def _run_corruption(fn, srcs, refs, max_workers: int) -> pd.DataFrame:
-    """Trả về DataFrame dạng dài: item_id, level, src, ref, hyp (bản đã làm hỏng)."""
+def _corruption_frame(results: Dict[int, Dict[int, str]], srcs, refs) -> pd.DataFrame:
+    rows = [{"item_id": i, "level": lvl, "src": srcs[i], "ref": refs[i], "hyp": txt}
+            for i in sorted(results) for lvl, txt in sorted(results[i].items())]
+    return pd.DataFrame(rows, columns=["item_id", "level", "src", "ref", "hyp"])
+
+
+def _run_corruption(fn, srcs, refs, max_workers: int, save_every: Optional[int] = None,
+                    on_save: Optional[Callable[[pd.DataFrame], None]] = None) -> pd.DataFrame:
+    """Trả về DataFrame dạng dài: item_id, level, src, ref, hyp (bản đã làm hỏng).
+    save_every/on_save: cứ thêm `save_every` câu làm hỏng xong thì gọi on_save(bảng các câu đã xong tới lúc đó).
+    Lỗi khi lưu tạm chỉ cảnh báo, không làm dừng việc sinh câu."""
     srcs, refs = list(srcs), list(refs)
     results: Dict[int, Dict[int, str]] = {}
     failed = []
+    last_saved = 0
+
+    def _save():
+        try:
+            on_save(_corruption_frame(results, srcs, refs))
+        except Exception as e:  # vd file đang bị khoá -> lần lưu sau thử lại
+            warnings.warn(f"Lưu tạm thất bại ({type(e).__name__}: {e})")
+
     try:
         from tqdm.auto import tqdm
     except Exception:  # pragma: no cover
@@ -807,13 +891,16 @@ def _run_corruption(fn, srcs, refs, max_workers: int) -> pd.DataFrame:
             except Exception as e:
                 failed.append(i)
                 warnings.warn(f"item {i} lỗi: {e}")
+                continue
+            if (on_save and save_every and len(results) - last_saved >= save_every
+                    and len(results) + len(failed) < len(futs)):   # câu cuối: bản đầy đủ do bên gọi tự lưu
+                _save()
+                last_saved = len(results)
     if failed:
         print(f"⚠ {len(failed)} câu làm hỏng thất bại, bị loại: {failed[:20]}")
     if not results:
         raise RuntimeError("Tất cả câu đều làm hỏng thất bại — kiểm tra API key, tên model LLM và các cảnh báo phía trên.")
-    rows = [{"item_id": i, "level": lvl, "src": srcs[i], "ref": refs[i], "hyp": txt}
-            for i in sorted(results) for lvl, txt in sorted(results[i].items())]
-    return pd.DataFrame(rows)
+    return _corruption_frame(results, srcs, refs)
 
 
 # =============================================================================
@@ -932,14 +1019,23 @@ def inter_annotator_agreement(wide: pd.DataFrame) -> Dict[str, object]:
     return out
 
 
+def _norm_text(x) -> str:
+    """So khớp câu nguồn: chuẩn hoá Unicode (NFC) + gộp khoảng trắng (Excel/Mac có thể đổi dạng dấu)."""
+    import unicodedata
+    return " ".join(unicodedata.normalize("NFC", str(x)).split()) if isinstance(x, str) else ""
+
+
 def load_annotations(ann_dir: str | Path, item_ids: Sequence[int],
-                     annotators: Optional[Sequence[str]] = None, min_scored: int = 1):
+                     annotators: Optional[Sequence[str]] = None, min_scored: int = 1,
+                     sources: Optional[Mapping[int, str]] = None):
     """Đọc phiếu do tool chấm điểm (annotation_tool/server.py) ghi ra: <ann_dir>/phase2_<tên>.csv.
 
     Trả về (wide, comments):
       wide     : index = item_id, cột = người chấm, giá trị = điểm 0–100 (NaN = chưa chấm)
       comments : bảng dài (item_id, annotator, comment) các ghi chú khác rỗng
-    annotators=None -> lấy tất cả người chấm có file; bỏ người có < min_scored câu đã chấm."""
+    annotators=None -> lấy tất cả người chấm có file; bỏ người có < min_scored câu đã chấm.
+    sources (item_id -> câu tiếng Việt): nếu truyền vào, với mỗi câu ĐÃ CHẤM, cột source_vi trong phiếu phải
+      trùng câu nguồn hiện tại; khác -> ValueError (phiếu làm trên file items cũ -> điểm sẽ bị ghép nhầm câu)."""
     ann_dir = Path(ann_dir)
     names = annotators or sorted(p.stem[len("phase2_"):] for p in ann_dir.glob("phase2_*.csv"))
     scores, notes = {}, []
@@ -956,6 +1052,17 @@ def load_annotations(ann_dir: str | Path, item_ids: Sequence[int],
         if s.notna().sum() < min_scored:
             print(f"• {a}: mới chấm {s.notna().sum()} câu -> bỏ qua")
             continue
+        if sources is not None and "source_vi" in d:
+            ids = d.item_id.astype(int)
+            chk = s.notna() & ids.isin(sources.keys())
+            lech = [int(i) for i, v in zip(ids[chk], d.source_vi[chk])
+                    if _norm_text(v) != _norm_text(sources[int(i)])]
+            if lech:
+                raise ValueError(
+                    f"{a}: {len(lech)}/{int(chk.sum())} câu đã chấm có source_vi KHÁC câu nguồn hiện tại "
+                    f"(vd item {lech[:8]}). Phiếu {p.name} có vẻ được chấm trên file phase2_items.csv cũ "
+                    f"-> điểm sẽ bị ghép nhầm câu. Hỏi lại người chấm đã dùng file items nào, hoặc bỏ phiếu "
+                    f"này ra khỏi {ann_dir} / khỏi ANNOTATORS.")
         scores[a] = pd.Series(s.values, index=d.item_id.astype(int))
         if "comment" in d:
             for iid, c in zip(d.item_id.astype(int), d.comment.fillna("")):
