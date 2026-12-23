@@ -360,59 +360,64 @@ def meta_correlation(r_hum: pd.Series, r_syn: pd.Series) -> Dict[str, float]:
     }
 
 
+def _boot_mc_values(metric_df: pd.DataFrame, human: Sequence[float], syn_dfs: Dict[str, pd.DataFrame],
+                    metric_cols: Sequence[str], n_boot: int, seed: int, item_col: str) -> Dict[str, np.ndarray]:
+    """Lõi bootstrap MC (bản nhanh, MỘT MẪU CHUNG).
+    Mỗi vòng rút có hoàn lại n câu (chỉ số dòng 0..n-1); CÙNG các câu đó dùng cho r_hum (bản dịch thật + điểm người)
+    và cho r_syn của MỌI bộ dữ liệu ảo -> so sánh cặp. Giả định: dòng i của metric_df ứng với item_id == i.
+    Nhanh vì Spearman(metric, −mức) trong từng câu không phụ thuộc câu nào khác được rút, nên tính sẵn 1 lần
+    (per_item_r_syn) rồi mỗi vòng chỉ lấy trung bình; r_hum tính cả các metric cùng lúc bằng ma trận."""
+    cols = [c for c in metric_cols if c in metric_df.columns]
+    X = metric_df[cols].to_numpy(float)
+    h = np.asarray(human, float)
+    if len(h) != len(X):
+        raise ValueError(f"Số điểm người ({len(h)}) khác số dòng metric ({len(X)})")
+    n = len(X)
+    S = {k: per_item_r_syn(df, cols, item_col=item_col).reindex(range(n))[cols].to_numpy(float)
+         for k, df in syn_dfs.items()}           # câu không có dữ liệu ảo -> NaN, bị bỏ khi lấy trung bình
+    rng = np.random.default_rng(seed)
+    vals = {k: np.empty(n_boot) for k in S}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        for b in range(n_boot):
+            idx = rng.integers(0, n, n)
+            rh = _spearman_cols(X[idx], h[idx])
+            for k, Sk in S.items():
+                rs = np.nanmean(Sk[idx], axis=0)
+                ok = np.isfinite(rh) & np.isfinite(rs)
+                vals[k][b] = _spearman(rh[ok], rs[ok])
+    return vals
+
+
 def bootstrap_mc(metric_df: pd.DataFrame, human: Sequence[float], syn_df: pd.DataFrame,
                  metric_cols: Sequence[str], n_boot: int = 1000, seed: int = 0,
                  item_col: str = "item_id", syn_variant: str = "r_syn") -> Dict[str, float]:
-    """Khoảng tin cậy 95% cho MC (Spearman) bằng bootstrap trên segment.
+    """Khoảng tin cậy 95% cho MC (Spearman) bằng bootstrap trên câu (một mẫu chung cho r_hum và r_syn).
     Giả định: dòng i của metric_df ứng với item_id == i trong syn_df (cùng tập câu)."""
-    rng = np.random.default_rng(seed)
-    human = np.asarray(human, float)
-    n = len(human)
-    groups = {k: g for k, g in syn_df.groupby(item_col)}
-    keys = np.array(sorted(groups))
-    vals = []
-    for _ in range(n_boot):
-        idx = rng.integers(0, n, n)
-        rh = human_correlation(metric_df.iloc[idx].reset_index(drop=True), human[idx])["r_hum"]
-        kidx = rng.choice(keys, len(keys), replace=True)
-        boot_syn = pd.concat([groups[k].assign(**{item_col: j}) for j, k in enumerate(kidx)])
-        rs = synthetic_correlation(boot_syn, metric_cols, item_col=item_col)[syn_variant]
-        cols = [c for c in metric_cols if c in rh.index]
-        vals.append(_spearman(rh[cols].values, rs[cols].values))
-    vals = np.array(vals, float)
-    return {"MC_mean": float(np.nanmean(vals)),
-            "CI95_low": float(np.nanpercentile(vals, 2.5)),
-            "CI95_high": float(np.nanpercentile(vals, 97.5))}
+    if syn_variant != "r_syn":
+        raise ValueError("Bootstrap chỉ hỗ trợ r_syn (grouped) — biến thể chính của pipeline")
+    v = _boot_mc_values(metric_df, human, {"syn": syn_df}, metric_cols, n_boot, seed, item_col)["syn"]
+    return {"MC_mean": float(np.nanmean(v)),
+            "CI95_low": float(np.nanpercentile(v, 2.5)),
+            "CI95_high": float(np.nanpercentile(v, 97.5))}
 
 
 def bootstrap_mc_multi(metric_df: pd.DataFrame, human: Sequence[float], syn_dfs: Dict[str, pd.DataFrame],
                        metric_cols: Sequence[str], n_boot: int = 1000, seed: int = 0,
                        item_col: str = "item_id", syn_variant: str = "r_syn") -> pd.DataFrame:
-    """Bootstrap MC cho nhiều bộ dữ liệu tổng hợp (vd zero-shot vs few-shot) với CÙNG mẫu resample
-    ở mỗi vòng -> so sánh cặp công bằng. Trả về CI95 cho từng bộ và cho hiệu số (bộ sau − bộ đầu)."""
-    rng = np.random.default_rng(seed)
-    human = np.asarray(human, float)
-    n = len(human)
+    """Bootstrap MC cho nhiều bộ dữ liệu tổng hợp (vd zero-shot vs few-shot) với CÙNG mẫu câu ở mỗi vòng
+    (dùng chung cho r_hum và mọi bộ) -> so sánh cặp công bằng. Trả về CI95 cho từng bộ và cho hiệu số (bộ sau − bộ đầu)."""
+    if syn_variant != "r_syn":
+        raise ValueError("Bootstrap chỉ hỗ trợ r_syn (grouped) — biến thể chính của pipeline")
     names = list(syn_dfs)
-    groups = {k: {i: g for i, g in df.groupby(item_col)} for k, df in syn_dfs.items()}
-    keys = np.arange(n)
-    vals = {k: [] for k in names}
-    for _ in range(n_boot):
-        idx = rng.integers(0, n, n)
-        rh = human_correlation(metric_df.iloc[idx].reset_index(drop=True), human[idx])["r_hum"]
-        kidx = rng.choice(keys, n, replace=True)
-        for k in names:
-            parts = [groups[k][i].assign(**{item_col: j}) for j, i in enumerate(kidx) if i in groups[k]]
-            rs = synthetic_correlation(pd.concat(parts), metric_cols, item_col=item_col)[syn_variant]
-            cols = [c for c in metric_cols if c in rh.index]
-            vals[k].append(_spearman(rh[cols].values, rs[cols].values))
+    vals = _boot_mc_values(metric_df, human, syn_dfs, metric_cols, n_boot, seed, item_col)
     rows = []
     for k in names:
-        v = np.array(vals[k], float)
+        v = vals[k]
         rows.append({"set": k, "MC_mean": np.nanmean(v), "CI95_low": np.nanpercentile(v, 2.5),
                      "CI95_high": np.nanpercentile(v, 97.5)})
     for k in names[1:]:
-        d = np.array(vals[k], float) - np.array(vals[names[0]], float)
+        d = vals[k] - vals[names[0]]
         rows.append({"set": f"{k} − {names[0]}", "MC_mean": np.nanmean(d), "CI95_low": np.nanpercentile(d, 2.5),
                      "CI95_high": np.nanpercentile(d, 97.5), "P(diff>0)": float(np.nanmean(d > 0))})
     return pd.DataFrame(rows).set_index("set")
@@ -1077,6 +1082,479 @@ def aggregate_human_scores(wide: pd.DataFrame) -> pd.DataFrame:
     """Chuẩn hoá z-score theo từng annotator (như WMT) rồi lấy trung bình."""
     z = (wide - wide.mean()) / wide.std(ddof=0)
     return pd.DataFrame({"human_raw": wide.mean(axis=1), "human_z": z.mean(axis=1)})
+
+
+# =============================================================================
+# 9. PHÂN TÍCH METRIC (notebook 03) — chỉ ĐỌC kết quả đã lưu: không gọi LLM, không tính lại metric
+# =============================================================================
+def _spearman_cols(X: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """Spearman giữa TỪNG cột của X và vector y (vector hoá, hạng trung bình cho giá trị trùng).
+    Cột hằng số -> NaN. Cột có NaN -> tính riêng trên các dòng không thiếu."""
+    X, y = np.asarray(X, float), np.asarray(y, float)
+    if np.isnan(X).any() or np.isnan(y).any():
+        return np.array([_spearman(X[ok, j], y[ok]) if (ok := ~(np.isnan(X[:, j]) | np.isnan(y))).sum() > 2
+                         else np.nan for j in range(X.shape[1])])
+    rx = np.apply_along_axis(stats.rankdata, 0, X)
+    ry = stats.rankdata(y)
+    rx, ry = rx - rx.mean(0), ry - ry.mean()
+    den = np.sqrt((rx ** 2).sum(0) * (ry ** 2).sum())
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return (rx * ry[:, None]).sum(0) / den
+
+
+def per_item_r_syn(syn_df: pd.DataFrame, metric_cols: Sequence[str], item_col: str = "item_id",
+                   level_col: str = "level") -> pd.DataFrame:
+    """Spearman(metric, −mức) trong TỪNG câu gốc (6 phiên bản). Trung bình theo cột (bỏ NaN) chính là r_syn
+    của synthetic_correlation() -> dùng để bootstrap r_syn rất nhanh (chỉ cần lấy trung bình lại)."""
+    rows = {}
+    for i, g in syn_df.groupby(item_col):
+        if len(g) >= 3:
+            rows[int(i)] = _spearman_cols(g[list(metric_cols)].values, -g[level_col].values.astype(float))
+    return pd.DataFrame.from_dict(rows, orient="index", columns=list(metric_cols)).sort_index()
+
+
+def bootstrap_metrics(metric_real: pd.DataFrame, human: Sequence[float], item_syn: pd.DataFrame,
+                      n_boot: int = 1000, seed: int = 0) -> Dict[str, object]:
+    """Bootstrap theo câu cho r_hum, r_syn của TỪNG metric và cho MC.
+    Giả định (như bootstrap_mc): dòng i của metric_real ứng với câu gốc item_id == i của dữ liệu ảo.
+    Mỗi vòng dùng CÙNG một mẫu câu cho cả bản dịch thật và câu hỏng (so sánh cặp).
+    Trả về: metrics, point (DataFrame r_hum/r_syn), boot_hum, boot_syn (n_boot × số metric), boot_mc, mc."""
+    metrics = [m for m in metric_real.columns if m in item_syn.columns]
+    X = metric_real[metrics].to_numpy(float)
+    h = np.asarray(human, float)
+    if len(h) != len(X):
+        raise ValueError(f"Số điểm người ({len(h)}) khác số dòng metric thật ({len(X)})")
+    n = len(X)
+    S = item_syn.reindex(range(n))[metrics].to_numpy(float)   # câu không có dữ liệu ảo -> NaN, bị bỏ khi lấy TB
+    point = pd.DataFrame({"r_hum": _spearman_cols(X, h), "r_syn": np.nanmean(S, axis=0)}, index=metrics)
+    rng = np.random.default_rng(seed)
+    bh, bs = np.empty((n_boot, len(metrics))), np.empty((n_boot, len(metrics)))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)   # mean of empty slice khi mẫu rơi vào câu thiếu
+        for b in range(n_boot):
+            idx = rng.integers(0, n, n)
+            bh[b] = _spearman_cols(X[idx], h[idx])
+            bs[b] = np.nanmean(S[idx], axis=0)
+    mc_b = np.array([_spearman(bh[b], bs[b]) if np.isfinite(bh[b]).all() and np.isfinite(bs[b]).all()
+                     else _spearman(*[v[np.isfinite(bh[b]) & np.isfinite(bs[b])] for v in (bh[b], bs[b])])
+                     for b in range(n_boot)])
+    return {"metrics": metrics, "point": point, "boot_hum": pd.DataFrame(bh, columns=metrics),
+            "boot_syn": pd.DataFrame(bs, columns=metrics), "boot_mc": mc_b,
+            "mc": meta_correlation(point.r_hum, point.r_syn), "n_items": n, "n_boot": n_boot}
+
+
+def _ranks_desc(v: np.ndarray) -> np.ndarray:
+    """Hạng 1 = giá trị lớn nhất (metric tốt nhất)."""
+    return stats.rankdata(-np.asarray(v, float), method="average")
+
+
+def significance_clusters(point: pd.Series, boot: pd.DataFrame, alpha: float = 0.05) -> pd.Series:
+    """Chia metric thành NHÓM theo kiểu WMT Metrics: xếp theo điểm giảm dần; metric đứng đầu mở nhóm 1;
+    metric tiếp theo vẫn thuộc nhóm hiện tại nếu metric ĐẦU nhóm KHÔNG tốt hơn nó một cách có ý nghĩa
+    (CI(1−alpha) của hiệu số chứa 0); ngược lại nó mở nhóm mới. Nhóm 1 = tốt nhất."""
+    order = point.sort_values(ascending=False).index
+    out, c, head = {}, 1, order[0]
+    for m in order:
+        if m != head and np.nanpercentile(boot[head] - boot[m], 100 * alpha / 2) > 0:
+            c, head = c + 1, m
+        out[m] = c
+    return pd.Series(out)
+
+
+def metric_ci_table(res: Dict[str, object], alpha: float = 0.05) -> pd.DataFrame:
+    """Bảng chính cho từng metric: r_hum, r_syn kèm CI, hạng (1 = tốt nhất) kèm CI hạng, nhóm ý nghĩa."""
+    lo, hi = 100 * alpha / 2, 100 * (1 - alpha / 2)
+    rows = []
+    rk = {k: np.vstack([_ranks_desc(r) for r in res[f"boot_{k}"].to_numpy()]) for k in ("hum", "syn")}
+    cl = {k: significance_clusters(res["point"][f"r_{k}"], res[f"boot_{k}"], alpha) for k in ("hum", "syn")}
+    pr = {k: _ranks_desc(res["point"][f"r_{k}"].values) for k in ("hum", "syn")}
+    for j, m in enumerate(res["metrics"]):
+        row = {"metric": m, "family": METRIC_FAMILY.get(m, "lexical")}
+        for k in ("hum", "syn"):
+            b = res[f"boot_{k}"][m]
+            row.update({f"r_{k}": res["point"].loc[m, f"r_{k}"],
+                        f"r_{k}_lo": np.nanpercentile(b, lo), f"r_{k}_hi": np.nanpercentile(b, hi),
+                        f"rank_{k}": pr[k][j],
+                        f"rank_{k}_lo": np.percentile(rk[k][:, j], lo), f"rank_{k}_hi": np.percentile(rk[k][:, j], hi),
+                        f"cluster_{k}": int(cl[k][m])})
+        rows.append(row)
+    return pd.DataFrame(rows).set_index("metric").sort_values("r_hum", ascending=False)
+
+
+def _holm(p: np.ndarray) -> np.ndarray:
+    p = np.asarray(p, float); order = np.argsort(p); m = len(p)
+    adj = np.empty(m); run = 0.0
+    for r, i in enumerate(order):
+        run = max(run, min(1.0, (m - r) * p[i])); adj[i] = run
+    return adj
+
+
+def pairwise_metric_tests(point: pd.Series, boot: pd.DataFrame, alpha: float = 0.05) -> pd.DataFrame:
+    """Kiểm định từng cặp metric (A xếp trên B theo điểm): hiệu số r_A − r_B, CI bootstrap,
+    p hai phía = 2·min(P(d≤0), P(d≥0)), và p đã hiệu chỉnh Holm cho nhiều phép so sánh."""
+    order = list(point.sort_values(ascending=False).index)
+    rows = []
+    for i, a in enumerate(order):
+        for b in order[i + 1:]:
+            d = (boot[a] - boot[b]).to_numpy()
+            d = d[np.isfinite(d)]
+            p = min(1.0, 2 * min(np.mean(d <= 0), np.mean(d >= 0))) if len(d) else np.nan
+            rows.append({"metric_a": a, "metric_b": b, "diff": point[a] - point[b],
+                         "diff_lo": np.percentile(d, 100 * alpha / 2), "diff_hi": np.percentile(d, 100 * (1 - alpha / 2)),
+                         "p_boot": p})
+    df = pd.DataFrame(rows)
+    df["p_holm"] = _holm(df.p_boot.fillna(1).values)
+    df["significant"] = df.diff_lo > 0            # A tốt hơn B có ý nghĩa (không hiệu chỉnh)
+    df["significant_holm"] = df.p_holm < alpha
+    return df
+
+
+def rank_shift_table(res: Dict[str, object], threshold: int = 3) -> pd.DataFrame:
+    """Dữ liệu ảo xếp lệch metric nào so với người?
+    shift = hạng theo người − hạng theo dữ liệu ảo (>0: dữ liệu ảo xếp metric CAO hơn thực tế).
+    P(ảo xếp cao hơn) = tỉ lệ vòng bootstrap mà hạng ảo tốt hơn hạng người.
+    MC_bỏ_metric: MC tính lại khi bỏ riêng metric đó; delta > 0 -> metric này đang kéo MC xuống."""
+    p = res["point"]
+    rh, rs = _ranks_desc(p.r_hum.values), _ranks_desc(p.r_syn.values)
+    bh = np.vstack([_ranks_desc(r) for r in res["boot_hum"].to_numpy()])
+    bs = np.vstack([_ranks_desc(r) for r in res["boot_syn"].to_numpy()])
+    mc = _spearman(p.r_hum.values, p.r_syn.values)
+    rows = []
+    for j, m in enumerate(res["metrics"]):
+        keep = [k for k in res["metrics"] if k != m]
+        mc_wo = _spearman(p.loc[keep, "r_hum"].values, p.loc[keep, "r_syn"].values)
+        shift = rh[j] - rs[j]
+        rows.append({"metric": m, "family": METRIC_FAMILY.get(m, "lexical"),
+                     "r_hum": p.loc[m, "r_hum"], "r_syn": p.loc[m, "r_syn"],
+                     "rank_hum": rh[j], "rank_syn": rs[j], "shift": shift,
+                     "P(ảo xếp cao hơn)": float(np.mean(bs[:, j] < bh[:, j])),
+                     "MC_bỏ_metric": mc_wo, "delta_MC": mc_wo - mc,
+                     "nhận_xét": ("dữ liệu ảo đánh giá CAO hơn" if shift >= threshold else
+                                  "dữ liệu ảo đánh giá THẤP hơn" if shift <= -threshold else "khớp")})
+    return pd.DataFrame(rows).set_index("metric").sort_values("shift", ascending=False)
+
+
+def level_discrimination(syn_df: pd.DataFrame, metric_cols: Sequence[str], item_col: str = "item_id",
+                         level_col: str = "level", atol: float = 1e-9) -> pd.DataFrame:
+    """Độ nhạy theo mức lỗi: với mỗi cặp mức liền nhau (k, k+1), tỉ lệ câu gốc mà metric chấm bản mức k
+    CAO hơn bản mức k+1 (hoà tính 0.5). 0.5 = đoán mò, 1.0 = luôn phân biệt đúng.
+    Thêm 'tất cả cặp' (mọi k < j) và tỉ lệ hoà. Trả về bảng dài: metric, cặp, accuracy, tie_rate, n."""
+    levels = sorted(syn_df[level_col].unique())
+    pairs = [(a, b) for a, b in zip(levels[:-1], levels[1:])]
+    rows = []
+    for m in metric_cols:
+        w = syn_df.pivot_table(index=item_col, columns=level_col, values=m, aggfunc="first")
+        def _cmp(a, b):
+            ok = w[a].notna() & w[b].notna()
+            x, y = w.loc[ok, a].to_numpy(float), w.loc[ok, b].to_numpy(float)
+            tie = np.isclose(x, y, rtol=0, atol=atol)
+            return (x > y) & ~tie, tie
+        for a, b in pairs:
+            win, tie = _cmp(a, b)
+            n = len(win)
+            rows.append({"metric": m, "pair": f"{a}>{b}", "accuracy": (win.sum() + 0.5 * tie.sum()) / n if n else np.nan,
+                         "tie_rate": tie.mean() if n else np.nan, "n": n})
+        W = T = N = 0
+        for i, a in enumerate(levels):
+            for b in levels[i + 1:]:
+                win, tie = _cmp(a, b)
+                W, T, N = W + win.sum(), T + tie.sum(), N + len(win)
+        rows.append({"metric": m, "pair": "tất cả cặp", "accuracy": (W + 0.5 * T) / N if N else np.nan,
+                     "tie_rate": T / N if N else np.nan, "n": N})
+    return pd.DataFrame(rows)
+
+
+def discover_result_runs(results_dir: str | Path = "results", data_dir: str | Path = "data",
+                         ann_dir: str | Path = "annotations", verbose: bool = True) -> List[Dict[str, object]]:
+    """Tìm mọi bộ kết quả đã lưu: results/ (lần chạy hiện tại) và từng thư mục results/backup/*.
+    Mỗi bộ = (giai đoạn, LLM, chế độ). Đọc: metric trên bản dịch thật, metric trên câu hỏng, điểm người.
+      GĐ1: phase1_metrics_real_<cặp>.csv + phase1_metrics_syn_<cặp>.csv + phase1_mc_<cặp>.json;
+           điểm người = cột `human` của data/phase1_wmt24_<cặp>_sample.csv (cùng thứ tự dòng).
+      GĐ2: phase2_metrics_real.csv + phase2_metrics_syn_{zero,few}.csv + phase2_mc.json;
+           điểm người = human_z tính lại từ annotations/ theo đúng cách notebook 02 (cùng thứ tự items).
+    Bộ thiếu file (vd bản 120 câu PhoMT cũ) hoặc điểm người giả lập (DEMO_MODE) bị bỏ qua kèm lý do.
+    Kiểm tra: r_hum tính lại phải khớp r_hum notebook đã lưu (cột `r_hum_khop`)."""
+    results_dir, data_dir, ann_dir = Path(results_dir), Path(data_dir), Path(ann_dir)
+    cands = [results_dir] + sorted(p for p in (results_dir / "backup").glob("*") if p.is_dir())
+    runs, skipped = [], []
+    human2 = None
+
+    def _phase2_human():
+        nonlocal human2
+        if human2 is None:
+            items = pd.read_csv(data_dir / "phase2_items.csv")
+            meta_p = data_dir / "phase2_meta.json"
+            excl = json.loads(meta_p.read_text()).get("excluded_datasets", []) if meta_p.exists() else []
+            if "dataset" in items:
+                items = items[~items.dataset.isin(excl)].reset_index(drop=True)
+            wide, _ = load_annotations(ann_dir, items.item_id, min_scored=1,
+                                       sources=dict(zip(items.item_id, items.src)))
+            hz = aggregate_human_scores(wide)
+            z = (wide - wide.mean()) / wide.std(ddof=0)
+            hz["annot_z_std"] = z.std(axis=1, ddof=0)        # độ bất đồng giữa người chấm của từng câu
+            human2 = items.merge(hz, left_on="item_id", right_index=True).reset_index(drop=True)
+        return human2
+
+    for c in cands:
+        rd = c / "results" if (c / "results").is_dir() else c
+        dd = c / "data" if (c / "data").is_dir() else data_dir
+        label_dir = "results/" if c == results_dir else f"results/backup/{c.name}/"
+        # ---- GĐ1
+        for real_p in sorted(rd.glob("phase1_metrics_real_*.csv")):
+            lp = real_p.stem[len("phase1_metrics_real_"):]
+            syn_p, mc_p, smp = rd / f"phase1_metrics_syn_{lp}.csv", rd / f"phase1_mc_{lp}.json", dd / f"phase1_wmt24_{lp}_sample.csv"
+            if not smp.exists():
+                smp = data_dir / f"phase1_wmt24_{lp}_sample.csv"
+            miss = [p.name for p in (syn_p, smp) if not p.exists()]
+            if miss:
+                skipped.append((label_dir, f"GĐ1 {lp}: thiếu {miss}")); continue
+            meta = json.loads(mc_p.read_text()) if mc_p.exists() else {}
+            real, syn, smp_df = pd.read_csv(real_p), pd.read_csv(syn_p), pd.read_csv(smp)
+            runs.append({"phase": "GĐ1", "lang": lp, "mode": meta.get("corrupt_mode", "zero"),
+                         "llm": meta.get("llm") or c.name, "src_dir": label_dir, "real": real, "syn": syn,
+                         "human": smp_df["human"].to_numpy(float), "items": smp_df, "corr_path": rd / f"phase1_correlations_{lp}.csv"})
+        # ---- GĐ2
+        real_p, mc_p = rd / "phase2_metrics_real.csv", rd / "phase2_mc.json"
+        syn_ps = {m: rd / f"phase2_metrics_syn_{m}.csv" for m in ("zero", "few")}
+        if any(p.exists() for p in syn_ps.values()):
+            if not real_p.exists():
+                skipped.append((label_dir, "GĐ2: thiếu phase2_metrics_real.csv (bản cũ?)"))
+            else:
+                meta = json.loads(mc_p.read_text()) if mc_p.exists() else {}
+                if meta.get("simulated_human"):
+                    skipped.append((label_dir, "GĐ2: điểm người giả lập (DEMO_MODE)"))
+                else:
+                    hum = _phase2_human()
+                    real = pd.read_csv(real_p)
+                    if len(real) != len(hum):
+                        skipped.append((label_dir, f"GĐ2: {len(real)} dòng metric ≠ {len(hum)} câu chấm hiện tại"))
+                    else:
+                        for mode, sp in syn_ps.items():
+                            if sp.exists():
+                                runs.append({"phase": "GĐ2", "lang": "vi-en", "mode": mode,
+                                             "llm": meta.get("llm") or c.name, "src_dir": label_dir, "real": real,
+                                             "syn": pd.read_csv(sp), "human": hum["human_z"].to_numpy(float), "items": hum,
+                                             "corr_path": rd / "phase2_correlations.csv"})
+    for r in runs:   # kiểm tra r_hum tính lại == r_hum notebook đã lưu
+        bad = ~r["syn"]["level"].between(0, N_LEVELS - 1)
+        r["n_bad_level"] = int(bad.sum())          # vd LLM trả thừa khoá "6" -> bỏ, chỉ giữ mức 0–5
+        r["syn"] = r["syn"][~bad].reset_index(drop=True)
+        ok = None
+        if r["corr_path"].exists():
+            saved = pd.read_csv(r["corr_path"]).set_index("metric")["r_hum"]
+            mine = human_correlation(r["real"], r["human"])["r_hum"]
+            common = saved.index.intersection(mine.index)
+            ok = bool(np.allclose(saved[common], mine[common], atol=1e-3)) if len(common) else None
+        r["r_hum_khop"] = ok
+        r["llm_short"] = re.sub(r"[^A-Za-z0-9.\-]+", "_", str(r["llm"]).split("/")[-1]).strip("_")
+        rid = f"{'phase1' if r['phase'] == 'GĐ1' else 'phase2'}_{r['lang']}_{r['llm_short']}_{r['mode']}"
+        k, base = 2, rid
+        while any(o.get("run_id") == rid for o in runs if o is not r):   # cùng LLM chạy 2 lần -> thêm hậu tố
+            rid, k = f"{base}_{k}", k + 1
+        r["run_id"] = rid
+    if verbose:
+        for d, why in skipped:
+            print(f"  – bỏ qua {d}: {why}")
+    return runs
+
+
+# ---- 9b. Khi nào metric chấm lệch người: "chấm gắt oan" vs "bỏ lọt lỗi" --------------------------------
+_TOK_RE = re.compile(r"\w+", re.UNICODE)
+_NUM_RE = re.compile(r"\d+(?:[.,]\d+)*")
+NEGATION_WORDS = {
+    "en": {"not", "no", "never", "none", "nobody", "nothing", "neither", "nor", "cannot", "without", "n't"},
+    "de": {"nicht", "kein", "keine", "keinen", "keinem", "keiner", "keines", "nie", "niemals", "nichts",
+           "niemand", "weder", "ohne"},
+}
+
+
+def _toks(s: str) -> List[str]:
+    s = str(s).replace("n't", " n't")
+    return [w.lower() for w in _TOK_RE.findall(s)]
+
+
+def _entities(s: str) -> set:
+    """Từ viết hoa KHÔNG đứng đầu câu (xấp xỉ tên riêng). Với tiếng Đức mọi danh từ đều viết hoa
+    nên đặc trưng này ít ý nghĩa hơn -> chỉ dùng cho tiếng Anh."""
+    w = re.findall(r"\w+", str(s), re.UNICODE)
+    return {x for x in w[1:] if x[:1].isupper()}
+
+
+def text_pair_features(hyps: Sequence[str], refs: Sequence[str], lang: str = "en") -> pd.DataFrame:
+    """Đặc trưng thô của từng cặp (bản dịch/bản hỏng, tham chiếu). Dùng chung cho dữ liệu thật và dữ liệu ảo.
+      len_ref, len_ratio (hyp/ref theo số từ), overlap (tỉ lệ từ của hyp có trong ref = mức 'diễn đạt khác'),
+      identical (giống hệt ref), punct_case_only (chỉ khác dấu câu/hoa thường), reorder_only (cùng tập từ, khác thứ tự),
+      number_mismatch / negation_mismatch / entity_mismatch (con số, phủ định, tên riêng khác ref)."""
+    neg = NEGATION_WORDS.get(lang, NEGATION_WORDS["en"])
+    rows = []
+    for h, r in zip(hyps, refs):
+        h, r = str(h), str(r)
+        th, tr = _toks(h), _toks(r)
+        sr = set(tr)
+        nh, nr = sorted(_NUM_RE.findall(h)), sorted(_NUM_RE.findall(r))
+        rows.append({
+            "len_ref": len(tr), "len_ratio": (len(th) / len(tr)) if tr else np.nan,
+            "overlap": (sum(w in sr for w in th) / len(th)) if th else 0.0,
+            "identical": h.strip() == r.strip(),
+            "punct_case_only": h.strip() != r.strip() and th == tr,
+            "reorder_only": th != tr and sorted(th) == sorted(tr),
+            "has_number": bool(nr), "number_mismatch": nh != nr,
+            "negation_mismatch": sum(w in neg for w in th) != sum(w in neg for w in tr),
+            "entity_mismatch": (lang == "en") and _entities(h) != _entities(r),
+            "is_question": r.strip().endswith("?"),
+        })
+    return pd.DataFrame(rows)
+
+
+def binarize_features(raw: pd.DataFrame) -> pd.DataFrame:
+    """Đổi đặc trưng thô thành các đặc trưng ĐÚNG/SAI dễ đọc (ngưỡng theo tam phân vị của chính tập dữ liệu)."""
+    out = pd.DataFrame(index=raw.index)
+    q = lambda c, x: raw[c].quantile(x)
+    if "len_ref" in raw:
+        out["câu ngắn (len_ref ≤ q33)"] = raw.len_ref <= q("len_ref", 1 / 3)
+        out["câu dài (len_ref ≥ q67)"] = raw.len_ref >= q("len_ref", 2 / 3)
+    if "len_ratio" in raw:
+        d = (np.log(raw.len_ratio.clip(lower=1e-3))).abs()
+        out["độ dài lệch ref (|log tỉ lệ| ≥ q67)"] = d >= d.quantile(2 / 3)
+        out["ngắn hơn ref ≥20% (thiếu ý?)"] = raw.len_ratio <= 0.8
+        out["dài hơn ref ≥20% (thêm ý?)"] = raw.len_ratio >= 1.2
+    if "overlap" in raw:
+        out["diễn đạt khác ref (overlap ≤ q33)"] = raw.overlap <= q("overlap", 1 / 3)
+    for c, name in [("identical", "giống hệt ref"), ("punct_case_only", "chỉ khác dấu câu/hoa thường"),
+                    ("reorder_only", "chỉ đảo trật tự từ"), ("has_number", "câu có con số"),
+                    ("number_mismatch", "con số khác ref"), ("negation_mismatch", "phủ định khác ref"),
+                    ("entity_mismatch", "tên riêng khác ref"), ("is_question", "câu hỏi")]:
+        if c in raw and raw[c].any():
+            out[name] = raw[c].astype(bool)
+    for c in raw.columns:      # đặc trưng đã là đúng/sai do người gọi thêm vào (vd lỗi MQM, hệ thống dịch)
+        if c not in out and c not in ("len_ref", "len_ratio", "overlap") and raw[c].dtype == bool and c not in (
+                "identical", "punct_case_only", "reorder_only", "has_number", "number_mismatch",
+                "negation_mismatch", "entity_mismatch", "is_question"):
+            out[c] = raw[c]
+    return out.loc[:, out.any() & ~out.all()]          # bỏ đặc trưng toàn đúng/toàn sai
+
+
+def wmt_mqm_features(sample: pd.DataFrame, lang_pair: str) -> pd.DataFrame:
+    """Dạng lỗi MQM THẬT của WMT24 (do chuyên gia gán) cho từng câu trong mẫu GĐ1: ghép lại với file gốc
+    trên HuggingFace theo (doc_id, seg_id, sys_id). Trả về các cột đúng/sai: 'MQM: <loại lỗi>', 'MQM: có lỗi major'…"""
+    raw = pd.read_parquet(hf_dataset_file("rl-bandits-lab/SEGALE-WMT24-Human-Eval", f"wmt24/{lang_pair}.parquet"),
+                          columns=["doc_id", "seg_id", "sys_id", "errors"])
+    raw["seg_id"] = raw.seg_id.astype(str)
+    key = sample[["doc_id", "seg_id", "sys_id"]].astype({"seg_id": str})
+    m = key.merge(raw.drop_duplicates(["doc_id", "seg_id", "sys_id"]), on=["doc_id", "seg_id", "sys_id"], how="left")
+    rows = []
+    for errs in m.errors:
+        cats, sev = set(), set()
+        if errs is not None and not (isinstance(errs, float) and np.isnan(errs)):
+            for rater in errs:
+                for e in rater:
+                    if e.get("category") != "no error":
+                        cats.add(e.get("category")); sev.add(e.get("severity"))
+        rows.append({"cats": cats, "sev": sev})
+    out = pd.DataFrame(index=sample.index)
+    allc = sorted({c for r in rows for c in r["cats"]})
+    for c in allc:
+        out[f"MQM: lỗi {c}"] = [c in r["cats"] for r in rows]
+    out["MQM: có lỗi major"] = ["major" in r["sev"] or "critical" in r["sev"] for r in rows]
+    out["MQM: không lỗi nào"] = [not r["cats"] for r in rows]
+    return out
+
+
+def _pct_rank(x: np.ndarray) -> np.ndarray:
+    """Hạng phần trăm trong (0, 1], hoà lấy hạng trung bình."""
+    return stats.rankdata(x, method="average") / len(x)
+
+
+def human_disagreement_flags(metric_df: pd.DataFrame, human: Sequence[float], tau: float = 0.35) -> Dict[str, pd.DataFrame]:
+    """So từng câu (dữ liệu THẬT) giữa metric và người, trên thang HẠNG PHẦN TRĂM (vì MC/Spearman dựa trên hạng):
+      gap = hạng_metric − hạng_người.
+      * 'gắt_oan' : người chấm câu ở nửa TRÊN (hạng ≥ 0,5) nhưng metric xếp thấp hơn ≥ tau  -> phạt oan bản dịch tốt.
+      * 'bỏ_lọt'  : người chấm câu ở nửa DƯỚI (hạng < 0,5) nhưng metric xếp cao hơn ≥ tau -> không thấy lỗi.
+    tau = 0,35 nghĩa là lệch hơn 1/3 bảng xếp hạng."""
+    ph = _pct_rank(np.asarray(human, float))
+    gap = pd.DataFrame({m: _pct_rank(metric_df[m].to_numpy(float)) - ph for m in metric_df.columns}, index=metric_df.index)
+    hi = pd.Series(ph >= 0.5, index=metric_df.index)
+    return {"gap": gap, "gắt_oan": gap.le(-tau).mul(hi, axis=0), "bỏ_lọt": gap.ge(tau).mul(~hi, axis=0),
+            "human_pct": pd.Series(ph, index=metric_df.index)}
+
+
+def synthetic_disagreement_flags(syn_df: pd.DataFrame, metric_cols: Sequence[str], margin: float = 2.0,
+                                 item_col: str = "item_id", level_col: str = "level") -> Dict[str, pd.DataFrame]:
+    """Tương tự cho dữ liệu ẢO: trong mỗi câu gốc, xếp 6 phiên bản theo điểm metric (hạng 0 = tốt nhất)
+    rồi so với mức lỗi đã biết (mức k = hạng kỳ vọng k). gap = mức − hạng_metric.
+      * 'bỏ_lọt'  : phiên bản CÓ lỗi (mức ≥ 1) được metric xếp tốt hơn mức của nó ≥ margin bậc.
+      * 'gắt_oan' : phiên bản KHÔNG lỗi/lỗi rất nhẹ (mức 0–1) bị metric xếp tệ hơn ≥ margin bậc."""
+    lv = syn_df[level_col].to_numpy(float)
+    gap = pd.DataFrame(index=syn_df.index)
+    for m in metric_cols:
+        rk = syn_df.groupby(item_col)[m].rank(ascending=False, method="average") - 1
+        gap[m] = lv - rk.to_numpy(float)
+    return {"gap": gap, "bỏ_lọt": gap.ge(margin).mul(lv >= 1, axis=0),
+            "gắt_oan": gap.le(-margin).mul(lv <= 1, axis=0)}
+
+
+def _bh(p: np.ndarray) -> np.ndarray:
+    """Hiệu chỉnh Benjamini–Hochberg (FDR)."""
+    p = np.asarray(p, float); n = len(p); o = np.argsort(p)
+    q = np.empty(n); prev = 1.0
+    for r in range(n - 1, -1, -1):
+        i = o[r]; prev = min(prev, p[i] * n / (r + 1)); q[i] = prev
+    return q
+
+
+def feature_lift(flags: pd.DataFrame, feats: pd.DataFrame, base_mask: Optional[pd.Series] = None,
+                 min_n: int = 5) -> pd.DataFrame:
+    """Với từng (metric, đặc trưng): tỉ lệ câu bị gắn cờ khi CÓ đặc trưng so với khi KHÔNG có.
+    lift = tỉ lệ_có / tỉ lệ_không (>1: đặc trưng làm metric dễ lệch hơn). p = Fisher exact 2 phía, q = BH-FDR.
+    base_mask: chỉ xét các dòng này (vd chỉ phiên bản có lỗi khi tính 'bỏ lọt')."""
+    if base_mask is not None:
+        flags, feats = flags[base_mask.to_numpy()], feats[base_mask.to_numpy()]
+    rows = []
+    for f in feats.columns:
+        fx = feats[f].to_numpy(bool)
+        if fx.sum() < min_n or (~fx).sum() < min_n:
+            continue
+        for m in flags.columns:
+            y = flags[m].to_numpy(bool)
+            a, b = int((y & fx).sum()), int((~y & fx).sum())
+            c, d = int((y & ~fx).sum()), int((~y & ~fx).sum())
+            r1, r0 = a / (a + b), c / (c + d)
+            rows.append({"metric": m, "feature": f, "n_có": a + b, "tỉ_lệ_khi_có": r1, "tỉ_lệ_khi_không": r0,
+                         "lift": (r1 / r0) if r0 > 0 else (np.inf if r1 > 0 else np.nan),
+                         "p": stats.fisher_exact([[a, b], [c, d]])[1]})
+    df = pd.DataFrame(rows)
+    if len(df):
+        df["q"] = _bh(df.p.values)
+    return df
+
+
+def flag_rates(flags: Dict[str, pd.DataFrame], consensus: float = 0.8) -> pd.DataFrame:
+    """Tỉ lệ gắt oan / bỏ lọt của từng metric, kèm tỉ lệ sau khi bỏ các câu mà ≥ consensus số metric cùng lệch
+    (những câu đó nhiều khả năng do NGƯỜI chấm/tham chiếu/LLM sinh sai mức, không phải lỗi riêng của metric)."""
+    out = {}
+    for k in ("gắt_oan", "bỏ_lọt"):
+        f = flags[k]
+        cons = f.mean(axis=1) >= consensus
+        out[f"{k} (%)"] = 100 * f.mean()
+        out[f"{k} riêng (%)"] = 100 * f[~cons].mean()
+        out[f"câu mọi metric cùng {k}"] = int(cons.sum())
+    return pd.DataFrame(out)
+
+
+def weakness_profile(lifts: Dict[str, pd.DataFrame], q_max: float = 0.05, min_lift: float = 1.5,
+                     min_n: int = 10, top: int = 4) -> pd.DataFrame:
+    """Hồ sơ điểm yếu: với mỗi metric, các đặc trưng làm metric DỄ lệch hơn một cách có ý nghĩa
+    (q < q_max, lift ≥ min_lift, ít nhất min_n câu có đặc trưng), tách theo loại lệch. lifts = {'gắt_oan': df, 'bỏ_lọt': df}."""
+    out = {}
+    for kind, L in lifts.items():
+        if L is None or not len(L):
+            continue
+        s = L[(L.q < q_max) & (L.lift >= min_lift) & (L.n_có >= min_n)].sort_values("lift", ascending=False)
+        out[kind] = {m: "; ".join(f"{f} (×{l:.1f})" if np.isfinite(l) else f"{f} (chỉ xảy ra khi có)"
+                                  for f, l in zip(g.feature.head(top), g.lift.head(top)))
+                     for m, g in s.groupby("metric")}
+    metrics = sorted({m for L in lifts.values() if L is not None and len(L) for m in L.metric})
+    return pd.DataFrame(out, index=metrics).reindex(columns=list(lifts)).fillna("—")
 
 
 # =============================================================================
