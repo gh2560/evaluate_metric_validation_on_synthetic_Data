@@ -3,21 +3,22 @@
 Dự án kiểm tra xem **dữ liệu lỗi do LLM tạo ra** có thay được **điểm chấm của con người** khi đánh giá các metric dịch máy hay không.
 
 ```
-(câu nguồn, bản dịch, câu đích, điểm người) ──► 13 metric ──► r_hum = Spearman(metric, điểm người)
+(câu nguồn, bản dịch, câu đích, điểm người) ──► 14 metric ──► r_hum = Spearman(metric, điểm người)
               │
-              └─► LLM làm hỏng câu đích theo 6 mức (0 → 5) ──► 13 metric ──► r_syn = Spearman(metric, −mức)
+              └─► LLM làm hỏng câu đích theo 6 mức (0 → 5) ──► 14 metric ──► r_syn = Spearman(metric, −mức)
 
 MC = Spearman( vector r_hum , vector r_syn )      ← mỗi phần tử của vector là 1 metric
 ```
 
 - **MC cao**: thứ hạng metric theo dữ liệu tổng hợp (rẻ) khớp với thứ hạng theo điểm người (đắt).
-- **13 metric**: BLEU, chrF, chrF++, −TER, ROUGE-1/2/L, METEOR (lexical) · BERTScore P/R/F1 (embedding) · COMET, BLEURT (model-based).
+- **14 metric**: BLEU, chrF, chrF++, −TER, ROUGE-1/2/4/L, METEOR (lexical) · BERTScore P/R/F1 (embedding) · COMET, BLEURT (model-based).
 - Muốn hiểu bên trong mỗi bước làm gì: xem [mục 11](#11-pipeline-hoạt-động-chi-tiết-từng-bước).
 
 | Giai đoạn | Notebook | Dữ liệu | Điểm người | Làm hỏng câu |
 |---|---|---|---|---|
 | **1. Kiểm chứng code** | `01_phase1_wmt24_validation.ipynb` | WMT24 en→de, 200 câu | MQM chuyên gia (có sẵn) | zero-shot |
 | **2. Việt → Anh** | `02_phase2_phomt_vi_en.ipynb` | PhoMT và/hoặc Kaggle en–vi, 1000 câu | Nhóm tự chấm bằng tool, có tính IAA | zero-shot **và** few-shot |
+| **3. Đánh giá metric** | `03_metric_analysis.ipynb` | Đọc lại kết quả đã lưu của 01 và 02 (mọi LLM trong `results/backup/`) | — | — (không gọi LLM, không tính lại metric) |
 
 ---
 
@@ -43,6 +44,7 @@ MC = Spearman( vector r_hum , vector r_syn )      ← mỗi phần tử của ve
 .
 ├── 01_phase1_wmt24_validation.ipynb   # Giai đoạn 1
 ├── 02_phase2_phomt_vi_en.ipynb        # Giai đoạn 2
+├── 03_metric_analysis.ipynb           # Đánh giá metric: CI từng metric, nhóm ý nghĩa, xếp lệch, độ nhạy theo mức
 ├── mc_pipeline.py                     # Code dùng chung: metric, r_hum, r_syn, MC, LLM, IAA, vẽ biểu đồ
 ├── requirements.txt
 ├── prompts/
@@ -52,7 +54,7 @@ MC = Spearman( vector r_hum , vector r_syn )      ← mỗi phần tử của ve
 │   ├── static/index.html
 │   └── README.md                      # Hướng dẫn chi tiết cho người chấm
 ├── tools/
-│   └── build_notebooks.py             # Script sinh ra 2 notebook
+│   └── build_notebooks.py             # Script sinh ra 3 notebook
 │
 │   # Các thư mục dưới đây được TẠO RA khi chạy:
 ├── data/          # mẫu câu, bản dịch, dữ liệu tổng hợp              (.gitignore)
@@ -223,7 +225,7 @@ jupyter lab 01_phase1_wmt24_validation.ipynb
 | `N_SAMPLES` | `200` | Số câu lấy mẫu |
 | `MAX_SRC_CHARS` | `600` | Bỏ các đoạn quá dài |
 | `DRY_RUN` | `False` | Xem mục 4 |
-| `METRICS` | 8 nhóm / 13 metric | Bỏ bớt nếu thiếu GPU |
+| `METRICS` | 8 nhóm / 14 metric | Bỏ bớt nếu thiếu GPU |
 
 ### Chạy
 
@@ -233,9 +235,9 @@ Chọn **Run → Run All Cells**. Notebook lần lượt:
 |---|---|
 | 0 | `self_test()` |
 | 1 | Tải WMT24 (`rl-bandits-lab/SEGALE-WMT24-Human-Eval`), lấy 200 câu phân tầng theo điểm MQM |
-| 2 | 13 metric trên bản dịch thật → `r_hum` |
+| 2 | 14 metric trên bản dịch thật → `r_hum` |
 | 3 | LLM làm hỏng câu đích theo 6 mức (zero-shot) |
-| 4 | 13 metric trên 1.200 câu tổng hợp → `r_syn` |
+| 4 | 14 metric trên 1.200 câu tổng hợp → `r_syn` |
 | 5 | MC, bootstrap CI95, biểu đồ |
 | 6 | Checklist xác nhận + MC trên 7 metric đại diện |
 
@@ -294,7 +296,7 @@ jupyter lab 02_phase2_phomt_vi_en.ipynb
 
 Chạy **từ đầu tới hết mục 2**. Kết quả:
 
-- `data/phase2_sample.csv`: `N_SENT` cặp câu đã lấy mẫu (cột `dataset` cho biết nguồn). Phiên bản cũ đặt tên file là `data/phase2_phomt_sample.csv`; notebook vẫn đọc được file tên cũ.
+- `data/phase2_sample.csv`: `N_SENT` cặp câu đã lấy mẫu (cột `dataset` cho biết nguồn).
 - `data/phase2_meta.json`: dataset đang dùng.
 - `data/phase2_translations.csv`: bản dịch của mọi hệ thống.
 - `data/phase2_items.csv`: **mỗi câu được gán 1 hệ thống**. Đây là danh sách câu sẽ chấm.
@@ -337,7 +339,7 @@ Cần **ít nhất 2 người chấm**. Trong lúc chấm, có thể chạy ô *
 
 ### Bước 3: Viết ví dụ few-shot
 
-File [prompts/fewshot_vi_en.json](prompts/fewshot_vi_en.json) đã có sẵn 10 ví dụ (câu tự đặt, phủ đủ 6 mức) và 2 mục `TODO` để trống. Muốn thêm ví dụ, thay chữ `TODO` trong các mục đó bằng nội dung thật, hoặc chép thêm mục mới theo cùng dạng:
+File [prompts/fewshot_vi_en.json](prompts/fewshot_vi_en.json) là **kho ví dụ**: hiện có 77 ví dụ phủ đủ 6 mức (20 câu tự đặt + 57 câu nhóm viết từ bộ mẫu), và 2 mục `TODO` để trống. Muốn thêm ví dụ, thay chữ `TODO` trong các mục đó bằng nội dung thật, hoặc chép thêm mục mới theo cùng dạng:
 
 ```json
 {
@@ -348,7 +350,9 @@ File [prompts/fewshot_vi_en.json](prompts/fewshot_vi_en.json) đã có sẵn 10 
 ```
 
 - Mỗi ví dụ chỉ cần các mức bạn muốn minh hoạ (0–5), không bắt buộc đủ 6 mức.
-- Dùng câu **ngoài** tập đánh giá (`data/phase2_items.csv`).
+- Nên dùng câu **ngoài** tập đánh giá (`data/phase2_items.csv`). Ví dụ nào trùng câu đang đánh giá sẽ tự bị bỏ khỏi kho khi chạy (notebook in ra số ví dụ bị bỏ).
+- Trường bắt đầu bằng `_` (vd `_nguon`, `_item_id`) chỉ là ghi chú, code bỏ qua.
+- **Mỗi câu chỉ nhận 8 ví dụ** (`FEWSHOT_K` ở mục 6), chọn cố định từ kho theo `SEED` và chính câu đó, ưu tiên phủ đủ 6 mức. Đưa cả kho vào mọi prompt (~11.600 token) sẽ vượt ngữ cảnh 4096 token của qwen2.5:7b trên Ollama và bị cắt âm thầm.
 - Mục nào còn chữ `TODO` (ở `src`/`ref`, hoặc ở mọi mức) sẽ bị **bỏ qua** kèm thông báo. Mức nào còn `TODO` thì chỉ mức đó bị bỏ, các mức đã viết vẫn được dùng. Notebook vẫn chạy bình thường với các ví dụ đã viết xong.
 
 Hai chế độ làm hỏng câu:
@@ -356,7 +360,7 @@ Hai chế độ làm hỏng câu:
 | Chế độ | Prompt |
 |---|---|
 | `zero` | Định nghĩa 6 mức + câu cần làm hỏng (giống GĐ1) |
-| `few` | Giống hệt `zero` + các câu mẫu trong file JSON |
+| `few` | Giống hệt `zero` + 8 câu mẫu chọn từ file JSON |
 
 Chưa muốn chạy few-shot thì đặt `CORRUPT_MODES = ["zero"]` ở mục 6 của notebook.
 
@@ -367,7 +371,7 @@ Khi mọi người đã chấm xong, chọn **Run → Run All Cells**:
 | Mục | Việc làm |
 |---|---|
 | 4 | Đọc phiếu trong `annotations/` → IAA (Krippendorff α, ICC, Spearman từng cặp), liệt kê câu `REF_SAI` (đặt `EXCLUDE_REF_BAD = True` để loại), gộp điểm người (z-score theo từng người) |
-| 5 | 13 metric trên bản dịch thật → `r_hum` |
+| 5 | 14 metric trên bản dịch thật → `r_hum` |
 | 6 | In prompt zero/few để kiểm tra → LLM làm hỏng câu theo **cả 2 chế độ** |
 | 7 | `r_syn_zero`, `r_syn_few`, MC của từng chế độ, **bootstrap cặp** cho hiệu số MC (few − zero) |
 | 8 | Độ vững: MC tính riêng theo từng người chấm và trên 7 metric đại diện |
@@ -390,6 +394,8 @@ Few-shot chỉ được coi là **khác biệt thực sự** so với zero-shot 
 |---|---|
 | `results/phase1_correlations_en-de.csv` | `r_hum`, `r_syn`, thứ hạng của từng metric (GĐ1) |
 | `results/phase1_mc_en-de.json` / `.png` | MC, CI95, biểu đồ (GĐ1) |
+| `data/phase2_synthetic_{zero,few}.csv` | Câu hỏng 6 mức (mỗi câu 6 dòng). **Ghi lại sau mỗi 100 câu** (`SAVE_EVERY` ở mục 6) và khi xong |
+| `data/phase2_synthetic_{zero,few}_wide.csv` | Như trên nhưng mỗi câu một dòng, cột `level_0`…`level_5` (mở bằng Excel) |
 | `results/phase2_iaa.json` | Chỉ số đồng thuận giữa người chấm |
 | `results/phase2_correlations.csv` | `r_hum`, `r_syn_zero`, `r_syn_few` của từng metric |
 | `results/phase2_mc.json` / `.png` | MC từng chế độ, LLM đã dùng, số người chấm, số ví dụ few-shot |
@@ -398,6 +404,30 @@ Few-shot chỉ được coi là **khác biệt thực sự** so với zero-shot 
 | `results/*_metrics_*.csv` | Điểm từng metric cho từng câu (để phân tích thêm) |
 | `data/*_synthetic_*.csv` | Toàn bộ câu bị làm hỏng theo từng mức và chế độ |
 | `annotations/phase2_<tên>.csv` | Phiếu chấm của từng người |
+
+**Notebook 03** ghi mọi thứ vào `results/evaluate_metric/` (chạy khoảng 10–20 giây, chỉ đọc các file ở trên):
+
+| File | Nội dung |
+|---|---|
+| `mc_overview.csv` / `.png` | MC, p, CI95, Kendall, MC trên 7 metric đại diện — mỗi dòng một lần chạy (GĐ × LLM × zero/few) |
+| `ranking_all_runs.csv` | `r_hum`, `r_syn` và **nhóm ý nghĩa** của từng metric qua mọi lần chạy |
+| `rank_shift_all_runs.csv` | Độ lệch hạng (người − dữ liệu ảo) của từng metric qua mọi lần chạy |
+| `level_accuracy_all_runs.csv` | Tỉ lệ phân biệt đúng giữa các mức liền nhau, mọi lần chạy |
+| `summary.json` | Tóm tắt kết luận chính của từng lần chạy, dùng khi viết báo cáo |
+| `<lần chạy>/metric_ci.csv` / `.png` | Bước 1: r_hum, r_syn kèm CI95, hạng và CI của hạng, nhóm ý nghĩa |
+| `<lần chạy>/pairwise_{hum,syn}.csv` | Bước 1: kiểm định từng cặp metric (hiệu số, CI, p bootstrap, p Holm) |
+| `<lần chạy>/rank_shift.csv` / `.png` | Bước 2: metric nào bị dữ liệu ảo xếp cao/thấp hơn người, MC khi bỏ từng metric |
+| `<lần chạy>/level_discrimination.csv` / `.png` | Bước 3: độ nhạy theo cặp mức (0>1, 1>2, …), tỉ lệ hoà |
+| `<lần chạy>/level_means.csv` | Điểm trung bình của từng metric theo mức 0–5 |
+| `flag_rates_all.csv` | Mục 5: tỉ lệ **chấm gắt oan** và **bỏ lọt lỗi** của từng metric, trên dữ liệu thật và dữ liệu ảo |
+| `<giai đoạn>_real/flag_rates.csv` | Mục 5a (dữ liệu thật): tỉ lệ lệch, kèm số câu mà gần như mọi metric cùng lệch (do người chấm/tham chiếu) |
+| `<giai đoạn>_real/lift_{gắt_oan,bỏ_lọt}.csv` / `.png` | Đặc trưng câu nào làm metric dễ lệch hơn (lift, p Fisher, q BH); GĐ1 có thêm dạng lỗi MQM thật |
+| `<giai đoạn>_real/weakness_profile.csv` | Hồ sơ điểm yếu: với mỗi metric, các đặc trưng làm nó gắt oan / bỏ lọt có ý nghĩa |
+| `<giai đoạn>_real/examples.csv`, `consensus_*.csv` | Ví dụ câu bị lệch của từng metric; các câu mọi metric cùng lệch |
+| `<lần chạy>/syn_miss_rate_by_error_type.csv` | Mục 5b (dữ liệu ảo): % phiên bản có lỗi bị metric bỏ lọt, theo **dạng lỗi** (con số, phủ định, tên riêng, thiếu/thêm ý…) |
+| `<lần chạy>/syn_lift_*.csv` / `.png`, `syn_weakness_profile.csv`, `syn_flag_rates.csv` | Như mục 5a nhưng trên dữ liệu ảo |
+
+Muốn so sánh nhiều LLM: trước khi chạy lại 01/02 với LLM khác, chuyển kết quả cũ vào `results/backup/<tên>/results/` (GĐ1 thêm `data/phase1_wmt24_*_sample.csv` vào `results/backup/<tên>/data/`). Notebook 03 tự tìm mọi thư mục trong `results/backup/`.
 
 ---
 
@@ -409,7 +439,7 @@ Few-shot chỉ được coi là **khác biệt thực sự** so với zero-shot 
   - Thêm metric: viết hàm `metric_xxx(hyps, refs, **kw)` trả về `{"Tên": [điểm...]}`, thêm vào `METRIC_FUNCS` và `METRIC_FAMILY`.
 - **Nội dung notebook**: notebook được sinh từ [tools/build_notebooks.py](tools/build_notebooks.py). Có 2 cách:
   - Sửa thẳng trong Jupyter (đơn giản nhất). Khi đó **đừng** chạy lại script build, vì nó sẽ ghi đè thay đổi của bạn.
-  - Hoặc sửa script rồi chạy `python tools/build_notebooks.py` để sinh lại cả 2 notebook.
+  - Hoặc sửa script rồi chạy `python tools/build_notebooks.py` để sinh lại cả 3 notebook (**ghi đè**, mất kết quả đang hiển thị), hoặc `python tools/build_notebooks.py 03` để chỉ sinh một notebook.
 - **Model thay thế cho máy yếu**: trong `METRIC_KW`, đổi `bertscore_model` thành `"bert-base-multilingual-cased"` (GĐ1) hoặc `"roberta-base"` (GĐ2), và giảm `batch_size` xuống 8.
 
 ---
@@ -418,7 +448,7 @@ Few-shot chỉ được coi là **khác biệt thực sự** so với zero-shot 
 
 | Hiện tượng | Cách xử lý |
 |---|---|
-| `✗ comet / bertscore / bleurt BỎ QUA (...)` | Thiếu thư viện hoặc model. Xem thông báo lỗi đi kèm, cài lại theo mục 2. Notebook vẫn chạy với các metric còn lại, nhưng báo cáo cần đủ 13 metric |
+| `✗ comet / bertscore / bleurt BỎ QUA (...)` | Thiếu thư viện hoặc model. Xem thông báo lỗi đi kèm, cài lại theo mục 2. Notebook vẫn chạy với các metric còn lại, nhưng báo cáo cần đủ 14 metric |
 | `CUDA out of memory` | Giảm `batch_size` trong `METRIC_KW` (16 → 8 → 4), hoặc dùng model nhỏ hơn (mục 8). Restart kernel để giải phóng GPU |
 | `torch.cuda.is_available()` trả về `False` dù máy có GPU | Cài lại torch đúng phiên bản CUDA của máy (mục 2.2) |
 | `Không kết nối được Ollama` | Chạy `ollama serve` (hoặc mở ứng dụng Ollama), rồi chạy lại ô |
@@ -437,14 +467,15 @@ Few-shot chỉ được coi là **khác biệt thực sự** so với zero-shot 
 ## 10. Checklist trước khi viết báo cáo
 
 - [ ] `mp.self_test()` pass.
-- [ ] Cả 2 notebook chạy với `DRY_RUN = False`, `DEMO_MODE = False`, đủ 13 metric.
+- [ ] Cả 2 notebook chạy với `DRY_RUN = False`, `DEMO_MODE = False`, đủ 14 metric.
 - [ ] GĐ1 đạt các kiểm tra ở mục 5.
 - [ ] GĐ2: ≥ 2 người chấm, chấm đủ mọi câu, đã báo cáo Krippendorff α và ICC.
 - [ ] Đã quyết định có loại các câu `REF_SAI` không (`EXCLUDE_REF_BAD`).
 - [ ] Ghi lại: tên LLM (vd `ollama/qwen2.5:7b`), các hệ thống dịch, số câu, số người chấm, số ví dụ few-shot (đính kèm `prompts/fewshot_vi_en.json` trong phụ lục).
 - [ ] Báo cáo MC bằng Spearman + Kendall + CI95 cho GĐ1 (zero), GĐ2 (zero) và GĐ2 (few), kèm CI của hiệu số few − zero.
+- [ ] Chạy `03_metric_analysis.ipynb`: xếp hạng metric theo **nhóm ý nghĩa**, metric bị dữ liệu ảo xếp lệch, độ nhạy theo mức, đặc trưng câu/dạng lỗi khiến metric chấm gắt oan hoặc bỏ lọt lỗi.
 - [ ] Nêu giới hạn:
-  - MC chỉ tính trên 13 điểm (13 metric), nên CI rộng.
+  - MC chỉ tính trên 14 điểm (14 metric), nên CI rộng.
   - Điểm người GĐ1 là MQM chuyên gia, GĐ2 là DA 0–100 do nhóm tự chấm, nên so sánh giữa 2 giai đoạn chỉ xét xu hướng.
 
 ---
@@ -475,16 +506,16 @@ GĐ2:  G. Lấy mẫu PhoMT → H. Dịch → I. Chấm bằng tool → J. IAA, 
 5. **Lấy mẫu phân tầng**: chia các câu thành 5 nhóm theo điểm MQM (từ tệ đến tốt), lấy 40 câu mỗi nhóm, thiếu thì bù ngẫu nhiên → 200 câu. Điểm MQM dồn rất nhiều ở 0 (không lỗi). Lấy ngẫu nhiên thuần thì gần như toàn câu tốt, và Spearman với điểm người sẽ không đo được gì.
 6. Lưu `data/phase1_wmt24_<cặp>_sample.csv`.
 
-### Bước B — Tính 13 metric trên (MT, Ref)
+### Bước B — Tính 14 metric trên (MT, Ref)
 
-Hàm `mp.compute_metrics(hyps, refs, srcs, metrics=..., **METRIC_KW)` chạy lần lượt từng nhóm metric, **mỗi câu một điểm**. Kết quả là bảng `M_real`: 200 dòng (câu) × 13 cột (metric).
+Hàm `mp.compute_metrics(hyps, refs, srcs, metrics=..., **METRIC_KW)` chạy lần lượt từng nhóm metric, **mỗi câu một điểm**. Kết quả là bảng `M_real`: 200 dòng (câu) × 14 cột (metric).
 
 | Metric | So sánh | Cách tính |
 |---|---|---|
 | BLEU | MT ↔ Ref | Độ trùng n-gram (1–4) ở mức câu, `sacrebleu` với `effective_order` (tránh điểm 0 cho câu ngắn) |
 | chrF / chrF++ | MT ↔ Ref | F-score trên n-gram **ký tự**; chrF++ cộng thêm n-gram từ (1–2) |
 | −TER | MT ↔ Ref | Số phép sửa (thêm/xoá/thay/dịch chuyển) để biến MT thành Ref. **Đổi dấu** để mọi metric đều "cao = tốt" |
-| ROUGE-1/2/L | MT ↔ Ref | F-measure trùng unigram / bigram / chuỗi con chung dài nhất. Dùng tokenizer Unicode riêng, vì tokenizer gốc của `rouge_score` xoá chữ có dấu (ä, ö, chữ Việt…) |
+| ROUGE-1/2/4/L | MT ↔ Ref | F-measure trùng unigram / bigram / 4-gram / chuỗi con chung dài nhất (ROUGE-4 có trong bài báo gốc). Dùng tokenizer Unicode riêng, vì tokenizer gốc của `rouge_score` xoá chữ có dấu (ä, ö, chữ Việt…) |
 | METEOR | MT ↔ Ref | Khớp từ có tính cả gốc từ và từ đồng nghĩa (WordNet, chỉ đầy đủ cho tiếng Anh), có phạt sai thứ tự |
 | BERTScore P/R/F1 | MT ↔ Ref | Ghép từng token của MT với token giống nhất của Ref theo độ tương đồng cosine của embedding (`xlm-roberta-large` cho tiếng Đức, `roberta-large` cho tiếng Anh) |
 | COMET | Src + MT + Ref | Model `Unbabel/wmt22-comet-da`, được huấn luyện để dự đoán điểm người chấm |
@@ -497,7 +528,7 @@ Nếu một metric lỗi (thiếu thư viện, hết bộ nhớ…), hàm in `�
 Hàm `mp.human_correlation(M_real, human)`: với **mỗi metric**, tính Spearman giữa cột điểm metric (200 giá trị) và cột điểm người (200 giá trị).
 
 - Spearman đo **thứ hạng có khớp nhau không**: câu người chấm cao thì metric có chấm cao không. Nó không quan tâm thang điểm, nên so được BLEU (0–100) với MQM (âm) hay COMET (0–1).
-- Kết quả: 13 giá trị `r_hum`, mỗi metric một giá trị, kèm p-value. Đây là **vector thứ nhất**.
+- Kết quả: 14 giá trị `r_hum`, mỗi metric một giá trị, kèm p-value. Đây là **vector thứ nhất**.
 
 ### Bước D — LLM làm hỏng câu đích theo 6 mức
 
@@ -515,7 +546,7 @@ Lớp `mp.LLMCorruptor`, hàm `corrupt(srcs, refs)`.
   | 4 | Nhiều lỗi lớn, người đọc hiểu sai đáng kể |
   | 5 | Sai gần hết, chỉ còn chủ đề chung |
 
-- *(chỉ chế độ few-shot)* các câu mẫu trong `prompts/fewshot_vi_en.json`;
+- *(chỉ chế độ few-shot)* `FEWSHOT_K` (= 8) câu mẫu chọn từ `prompts/fewshot_vi_en.json` cho riêng câu này (`mp.select_fewshot`);
 - câu nguồn và câu đích cần làm hỏng;
 - yêu cầu trả về **JSON** dạng `{"0": "...", "1": "...", ..., "5": "..."}` viết bằng ngôn ngữ đích.
 
@@ -523,7 +554,7 @@ Lớp `mp.LLMCorruptor`, hàm `corrupt(srcs, refs)`.
 
 **3. Đọc kết quả** (`mp._parse_levels`): tìm khối `{...}` trong câu trả lời, đọc JSON, kiểm tra đủ 6 khoá 0–5 và không khoá nào rỗng. Sai định dạng thì gọi lại, tối đa 3 lần. Vẫn sai thì **loại câu đó** kèm cảnh báo. Nếu mọi câu đều thất bại thì báo lỗi và dừng.
 
-**4. Cache**: mỗi kết quả được ghi vào `cache/corrupt_*.jsonl`. Khoá cache là mã băm của phiên bản prompt, provider, model, cặp ngôn ngữ, chế độ zero/few, nội dung ví dụ few-shot, câu nguồn và câu đích. Chạy lại thì đọc từ cache, không gọi LLM. Đổi bất kỳ thứ nào trong khoá thì tự sinh lại.
+**4. Cache**: mỗi kết quả được ghi vào `cache/corrupt_*.jsonl`. Khoá cache là mã băm của phiên bản prompt, provider, model, cặp ngôn ngữ, chế độ zero/few, nội dung các ví dụ few-shot dùng cho câu đó, câu nguồn và câu đích. Chạy lại thì đọc từ cache, không gọi LLM. Đổi bất kỳ thứ nào trong khoá thì tự sinh lại.
 
 **5. Đầu ra**: bảng dạng dài `item_id, level, src, ref, hyp`. Với 200 câu thì có 200 × 6 = 1.200 dòng. `item_id` là số thứ tự của câu trong bảng mẫu, dùng để ghép với điểm người ở bước bootstrap.
 
@@ -537,7 +568,7 @@ Lớp `mp.LLMCorruptor`, hàm `corrupt(srcs, refs)`.
 
 ### Bước E — Tính metric trên dữ liệu tổng hợp
 
-Gọi lại đúng `mp.compute_metrics()` của bước B, với `hyps` = 1.200 bản hỏng, `refs` = câu đích **gốc**, `srcs` = câu nguồn. Kết quả `syn_scored`: 1.200 dòng × 13 metric, kèm `item_id` và `level`.
+Gọi lại đúng `mp.compute_metrics()` của bước B, với `hyps` = 1.200 bản hỏng, `refs` = câu đích **gốc**, `srcs` = câu nguồn. Kết quả `syn_scored`: 1.200 dòng × 14 metric, kèm `item_id` và `level`.
 
 Kiểm tra `mp.level_monotonicity()`: lấy điểm trung bình của mỗi metric theo từng mức, rồi xem có **giảm dần** từ mức 0 đến mức 5 không (cột `monotonic_decreasing`). `mp.plot_levels()` vẽ các đường này (đã chuẩn hoá 0–1 cho từng metric).
 
@@ -557,7 +588,7 @@ Ví dụ một câu, metric chrF:
 
 Thứ hạng gần đúng, chỉ đảo ở mức 2 và 3, nên Spearman ≈ 0.94. Một metric tốt có `r_syn` gần 1.
 
-**MC** (hàm `mp.meta_correlation(r_hum, r_syn)`): đặt 2 vector cạnh nhau, mỗi metric là một cặp, rồi tính Spearman (kèm Pearson và Kendall) **trên 13 metric**. Ví dụ rút gọn với 4 metric:
+**MC** (hàm `mp.meta_correlation(r_hum, r_syn)`): đặt 2 vector cạnh nhau, mỗi metric là một cặp, rồi tính Spearman (kèm Pearson và Kendall) **trên 14 metric**. Ví dụ rút gọn với 4 metric:
 
 | Metric | r_hum | hạng | r_syn | hạng |
 |---|---|---|---|---|
@@ -568,12 +599,14 @@ Thứ hạng gần đúng, chỉ đảo ở mức 2 và 3, nên Spearman ≈ 0.9
 
 Hai cột hạng trùng nhau hoàn toàn nên MC = 1: dữ liệu tổng hợp xếp hạng metric giống hệt người chấm. Lưu ý **MC so thứ hạng**, không so độ lớn. `r_syn` thường cao hơn `r_hum` nhiều, điều đó không ảnh hưởng gì.
 
-**Bootstrap CI95** (`mp.bootstrap_mc`; GĐ2 dùng `mp.bootstrap_mc_multi`). Lặp 1.000 lần:
-1. Lấy lại ngẫu nhiên có hoàn lại 200 câu để tính lại `r_hum`.
-2. Lấy lại ngẫu nhiên có hoàn lại các nhóm 6-bản-hỏng để tính lại `r_syn`.
-3. Tính lại MC.
+**Bootstrap CI95** (`mp.bootstrap_mc`; GĐ2 dùng `mp.bootstrap_mc_multi`).
+Trước vòng lặp, tính sẵn một lần Spearman(metric, −mức) trong từng câu gốc (bảng số câu × số metric). Rồi lặp 1.000 lần:
+1. Rút ngẫu nhiên có hoàn lại 200 câu (GĐ2: 500 câu). **Cùng các câu đó** được dùng cho cả `r_hum` và `r_syn` (một mẫu chung).
+2. `r_hum`: tính lại Spearman giữa metric và điểm người trên các câu vừa rút.
+3. `r_syn`: lấy trung bình các giá trị đã tính sẵn của các câu vừa rút (cho kết quả giống hệt việc tính lại từ đầu, vì tương quan trong một câu không phụ thuộc câu nào khác được rút).
+4. Tính lại MC.
 
-Bước này **không** tính lại metric, chỉ tính lại tương quan nên chạy nhanh. CI95 là khoảng từ phân vị 2.5% đến 97.5% của 1.000 giá trị MC. Ở GĐ2, mỗi vòng dùng **cùng một mẫu** cho cả zero và few, nên hiệu số MC (few − zero) được so trên cùng dữ liệu. `P(diff>0)` là tỉ lệ số vòng mà few-shot cho MC cao hơn.
+Bước này **không** tính lại metric, chỉ tính lại tương quan nên chạy trong vài giây. CI95 là khoảng từ phân vị 2.5% đến 97.5% của 1.000 giá trị MC. Ở GĐ2, mỗi vòng dùng **cùng một mẫu** cho cả zero và few, nên hiệu số MC (few − zero) được so trên cùng dữ liệu. `P(diff>0)` là tỉ lệ số vòng mà few-shot cho MC cao hơn.
 
 **Lưu kết quả**: `results/*_correlations*.csv`, `*_mc*.json`, `*_mc*.png` (xem mục 7).
 
@@ -610,7 +643,7 @@ Bước này **không** tính lại metric, chỉ tính lại tương quan nên 
 
 ### Bước J — Đọc phiếu, tính IAA và gộp điểm người (notebook 02 mục 4)
 
-1. **Đọc phiếu** (`mp.load_annotations`): đọc mọi file `annotations/phase2_*.csv`, tự nhận dấu `,` hoặc `;` và dấu phẩy thập phân. Báo lỗi nếu có điểm ngoài 0–100. Bỏ người chấm có ít hơn `MIN_SCORED` câu. Kết quả là bảng `wide`: dòng = câu, cột = người chấm, ô trống = chưa chấm. Hàm trả thêm bảng ghi chú.
+1. **Đọc phiếu** (`mp.load_annotations`): đọc mọi file `annotations/phase2_*.csv`, tự nhận dấu `,` hoặc `;` và dấu phẩy thập phân. Báo lỗi nếu có điểm ngoài 0–100, hoặc nếu câu đã chấm có `source_vi` khác câu nguồn hiện tại (phiếu chấm trên file `phase2_items.csv` cũ, điểm sẽ bị ghép nhầm câu). Bỏ người chấm có ít hơn `MIN_SCORED` câu. Kết quả là bảng `wide`: dòng = câu, cột = người chấm, ô trống = chưa chấm. Hàm trả thêm bảng ghi chú.
 2. **Câu `REF_SAI`**: liệt kê các câu có ghi chú chứa `REF_SAI`. Nếu `EXCLUDE_REF_BAD = True` thì bỏ các câu đó khỏi mọi bước sau.
 3. **IAA** (`mp.inter_annotator_agreement`):
    - **Krippendorff α (thang interval)**: so độ lệch điểm giữa các người chấm *trên cùng một câu* với độ lệch giữa *mọi cặp điểm bất kỳ*. α = 1 là đồng thuận tuyệt đối, α = 0 là như chấm ngẫu nhiên. Tính được cả khi có ô trống.
@@ -625,9 +658,9 @@ Nếu chưa có đủ 2 người chấm và `DEMO_MODE = True`, notebook **giả
 
 ### Bước K — Zero-shot vs few-shot và các kiểm tra độ vững (notebook 02 mục 6–9)
 
-1. **Mục 6**: đọc ví dụ few-shot (`mp.load_fewshot_examples`), bỏ qua các mục còn `TODO`, kiểm tra mức nằm trong 0–5. In prompt thực tế của từng chế độ để kiểm tra. Chạy bước D **hai lần**, một lần `mode="zero"` và một lần `mode="few"`. Cảnh báo nếu câu ví dụ trùng câu đánh giá.
+1. **Mục 6**: đọc ví dụ few-shot (`mp.load_fewshot_examples`), bỏ qua các mục còn `TODO`, kiểm tra mức nằm trong 0–5. In prompt thực tế của từng chế độ để kiểm tra. Bỏ ví dụ trùng câu đánh giá khỏi kho. Chạy bước D **hai lần**, một lần `mode="zero"` và một lần `mode="few"` (mỗi câu 8 ví dụ).
 2. **Mục 7**: chạy bước E–F cho từng chế độ → các cột `r_syn_zero`, `r_syn_few`, MC của từng chế độ, và CI95 của hiệu số MC.
 3. **Mục 8, độ vững**:
    - tính lại MC dùng điểm của **từng người chấm riêng lẻ** thay cho `human_z`. Nếu MC chỉ cao với một người thì kết luận phụ thuộc vào người chấm;
-   - tính lại MC chỉ trên 7 metric đại diện (BLEU, ROUGE-L, chrF, METEOR, BERTScore-F1, COMET, BLEURT), vì các metric cùng họ (ROUGE-1/2/L, BERTScore P/R/F1) gần như trùng nhau và có thể làm MC cao giả.
+   - tính lại MC chỉ trên 7 metric đại diện (BLEU, ROUGE-L, chrF, METEOR, BERTScore-F1, COMET, BLEURT), vì các metric cùng họ (ROUGE-1/2/4/L, BERTScore P/R/F1) gần như trùng nhau và có thể làm MC cao giả.
 4. **Mục 9, so với GĐ1**: đọc `results/phase1_correlations_en-de.csv` và `phase1_mc_en-de.json`, đặt MC của GĐ1 (zero), GĐ2 (zero) và GĐ2 (few) cạnh nhau. Tính thêm Spearman giữa vector `r_hum` của 2 giai đoạn (thứ hạng metric theo người có ổn định qua 2 bộ dữ liệu không) và tương tự với `r_syn`.

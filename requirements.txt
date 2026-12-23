@@ -5,7 +5,7 @@ scipy
 matplotlib
 seaborn
 tqdm
-pyarrow
+pyarrow<20               # pyarrow >= 20 cần NumPy 2, mà COMET cần NumPy 1.x
 huggingface_hub
 
 # Lexical metrics
